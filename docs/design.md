@@ -133,6 +133,10 @@ The script cache is volatile (restart, failover, `SCRIPT FLUSH`).
   not 0); on `NOSCRIPT` it sends the same call once as
   `EVAL`, with the same nonce. `NOSCRIPT` never reaches the failure policy; a failure of that `EVAL` is classified
   normally. The packages send these commands themselves, so every adapter sends the same sequence.
+- `reset()` does not use the script: it sends `DEL <key>`. TypeScript, for an ioredis `db` other than 0, sends
+  `EVAL "redis.call('SELECT', ARGV[1]) return redis.call('DEL', KEYS[1])" 1 <key> <db>` instead (the database read
+  at construction), so a rejected or denied `SELECT` raises before the deletion and never falls back to a plain
+  `DEL` on the connection's database. See "Resetting a bucket".
 
 ## Public API
 
@@ -142,6 +146,37 @@ The script cache is volatile (restart, failover, `SCRIPT FLUSH`).
 plus `resetAfterMs`) and `degraded` (the failure policy produced the result; the request may still have been
 recorded). `retryAfterSeconds(result)` (PHP: `$result->retryAfterSeconds()`) is `ceil(retryAfterMs / 1000)`, at
 least 1 when denied and 0 when allowed, for a 429's `Retry-After`.
+
+`reset(identifier)` returns nothing (TypeScript `Promise<void>`, PHP `void`), not whether a key existed.
+
+### Resetting a bucket
+
+`reset(identifier)` deletes the key `hit(identifier)` uses, built by the same code after the same identifier
+validation (PHP: a private helper whose parameter is `#[\SensitiveParameter]`, like `hit()`'s and `reset()`'s).
+Scope: `(prefix, name, windowMs, identifier)`; the limit is not in the key, so limiters differing only in their
+limit share it. The identifier is used as given: no trimming, escaping, hashing or wildcards. `DEL` removes any
+value at the key, a wrongly typed one included. `DEL` rather than `UNLINK`: the minimal command and ACL surface;
+a bucket holds at most `limit` small members, so synchronous freeing is the deliberate trade-off.
+
+- Failure policy: none. Every error throws in both modes (connection, timeout, `LOADING`/`BUSY`/`READONLY`,
+  `NOPERM`, a rejected `SELECT`), like `load()`, and `onError` never runs: the callback describes a degraded hit
+  result and reset has none. PHP goes through the same adapters as `hit()`: Predis error values become
+  `ServerException`, a `StreamInitException` (nothing sent) is retried once and nothing else is, phpredis
+  recorded errors are thrown and the deferred `OPT_PREFIX` check runs first.
+- Reply validation: only `0` or `1` is accepted (TypeScript also `"0"`/`"1"` from a `stringNumbers` client); any
+  other reply (`false`, `null`, `QUEUED`, `OK`, a phpredis `false` with no recorded error) throws
+  `Error`/`UnexpectedValueException` `unexpected reply to the bucket deletion`.
+- Success means the server acknowledged deleting the key, or its absence, when the command ran. It does not
+  promise the key stays absent (a concurrent hit can recreate it) or reach replicas, persistence or backups
+  beyond the server's own rules.
+- Indeterminate outcomes: a timeout or lost reply leaves it unknown whether the key was deleted; a client-side
+  timeout does not cancel the server's execution. The library never retries after one, but client resends
+  (ioredis `autoResendUnfulfilledCommands`) and application retries delete again and so erase hits recorded in
+  between. Preventing that would need reset deduplication stored outside the bucket; not provided.
+- Callers own the handling and observability of a failed reset. Raw client errors may contain the key, and so
+  the identifier, as with `hit()`. Do not hold database transactions or row locks across the call.
+- Permissions: `load()` does not prove `DEL` is allowed. An ioredis `db` other than 0 also needs `EVAL` and
+  `SELECT`. Runtime connection `SELECT` stays unsupported; PHP uses the connection's database.
 
 ### Validation
 
@@ -195,6 +230,7 @@ export declare class SlidingWindowLimiter {
   constructor(options: LimiterOptions);
   load(): Promise<void>;
   hit(identifier: string): Promise<LimitResult>;
+  reset(identifier: string): Promise<void>;
 }
 export declare function retryAfterSeconds(result: LimitResult): number;
 ```
@@ -230,6 +266,7 @@ final class SlidingWindowLimiter
         FailMode $failMode, ?\Closure $onError = null, string $prefix = 'rsw:');
     public function load(): void;
     public function hit(#[\SensitiveParameter] string $identifier): Result;
+    public function reset(#[\SensitiveParameter] string $identifier): void;
 }
 ```
 
@@ -424,6 +461,22 @@ Integration (real server):
   with the script cached and after `SCRIPT FLUSH`, without the callback, and a database-0 bucket keeps its members
   and TTL. A user whose ACL denies `SELECT`: `hit()` throws, nothing recorded in database 0. A script call with
   `ARGV[4]` leaves the caller's connection on its own database for the next argument-less call.
+
+### Acceptance outcomes for RSW-19 (reset)
+
+- Unit, both languages and both PHP clients: `reset()` sends `DEL` of exactly the key `hit()` built (colons in the
+  identifier kept); an invalid identifier throws with nothing sent; replies other than `0`/`1` throw (TypeScript
+  string forms only with `stringNumbers`; phpredis `false` without a recorded error); every client error, outages
+  included, throws once in both modes with no callback and no retry (Predis: one retry of a `StreamInitException`
+  only); the phpredis deferred `OPT_PREFIX` check runs before `DEL`; PHP `reset()` and the key helper mark the
+  identifier `#[\SensitiveParameter]`. TypeScript `db` 2 sends the `SELECT`-then-`DEL` `EVAL` with the index read at
+  construction; a rejected `SELECT` throws without a plain `DEL`.
+- Integration, all three servers: a full bucket reset leaves no key and the next hit is allowed with `limit - 1`
+  remaining; other identifiers and windows (and, TypeScript, names) survive a reset from a limiter with another
+  limit; an absent key and a wrongly typed value both succeed (the value is gone); a refused port throws in both
+  modes without the callback. TypeScript `db` 2: reset deletes the db-2 bucket and leaves a same-name db-0 key and
+  the connection's database alone, and still targets db 2 after a reconnect; `db` 9999 throws in both modes and a
+  seeded db-0 bucket keeps its members and TTL; a user denied `SELECT` throws and the db-0 key survives.
 
 Smoke: RSW-2 adds the gate's `smoke` command (`scripts/docker-test.sh smoke`) and the consumer scenario scripts in
 `tests/smoke/`, run from the packed tarball; RSW-3 adds `tests/smoke/php/`, run from the `composer archive` of the package.

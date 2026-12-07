@@ -175,4 +175,25 @@ final class ValidationTest extends TestCase
         self::assertTrue($first->allowed);
         self::assertFalse($limiter->hit('x')->degraded);
     }
+
+    #[Test]
+    public function reset_on_a_phpredis_client_that_cannot_read_options_checks_on_the_call(): void
+    {
+        $client = new FakePhpRedis([1]);
+        $client->prefixReads = [new \RedisException('Redis server went away'), 'app:'];
+        $limiter = self::make(client: $client);
+        try {
+            $limiter->reset('x');
+            self::fail('no exception');
+        } catch (\InvalidArgumentException $error) {
+            self::assertStringContainsString('OPT_PREFIX', $error->getMessage());
+        }
+        self::assertSame([], $client->sent);
+
+        $client = new FakePhpRedis([1]);
+        $client->prefixReads = [new \RedisException('Redis server went away'), new \RedisException('Redis server went away')];
+        $limiter = self::make(client: $client, failMode: FailMode::Open);
+        $this->expectException(\RedisException::class);
+        $limiter->reset('x');
+    }
 }

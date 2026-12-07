@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - TypeScript: ioredis clients on a database other than 0 (`new Redis({ db: 2 })`), released in v1.1.0. The limiter sends the index with every call and the script selects it itself, so a failed connection `SELECT` never reads or records against database 0; an index the server rejects, or a `SELECT` the ACL denies, throws from `load()` and `hit()` in both modes. The Lua script takes an optional fourth argument, so its SHA changes; with `db` unset or 0 the calls are as before.
 
+- `reset(identifier)` in both packages (TypeScript `Promise<void>`, PHP `void`): deletes exactly the bucket `hit()` uses, after the same identifier validation, with `DEL` (TypeScript on a nonzero ioredis `db`: an `EVAL` that runs `SELECT` then `DEL`). Every error throws in both failure modes and `onError` never runs; a timeout leaves the outcome unknown (README, "Resetting a bucket").
+
 ### Changed
 
 - Laravel: during an outage the degraded-result warning is logged at most once a minute per limiter, using a marker in a local Laravel cache store (`warning_store`, env `RSW_WARNING_STORE`, default `file`; `null` logs every result). A failing store logs anyway and never fails the request.

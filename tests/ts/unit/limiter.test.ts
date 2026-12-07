@@ -524,6 +524,92 @@ describe('the onError callback', () => {
   });
 });
 
+describe('reset()', () => {
+  it('sends DEL of the same key hit() builds, for db 0 or an unset db', async () => {
+    const { limiter: l, call } = limiter({}, async (command) =>
+      command === 'DEL' ? 1 : [1, 2, 0, 60000],
+    );
+    await l.hit('2001:db8::1');
+    await expect(l.reset('2001:db8::1')).resolves.toBeUndefined();
+    const hitKey = call.mock.calls[0]![3];
+    expect(hitKey).toBe('rsw:login:60000:2001:db8::1');
+    expect(call.mock.calls[1]).toEqual(['DEL', hitKey]);
+    const zero = fakeClient(async () => 0, { db: 0 });
+    await limiter({ client: zero.client }).limiter.reset('x');
+    expect(zero.call).toHaveBeenCalledWith('DEL', 'rsw:login:60000:x');
+  });
+
+  it('for a database other than 0, EVALs SELECT then DEL with the index read at construction', async () => {
+    const fake = fakeClient(async () => 1, { db: 2 });
+    const { limiter: l } = limiter({ client: fake.client, prefix: 'a:' });
+    (fake.client.options as { db?: number }).db = 5;
+    await l.reset('x');
+    expect(fake.call).toHaveBeenCalledTimes(1);
+    const [command, script, ...rest] = fake.call.mock.calls[0]!;
+    expect(command).toBe('EVAL');
+    expect(script).toBe("redis.call('SELECT', ARGV[1]) return redis.call('DEL', KEYS[1])");
+    expect(rest).toEqual([1, 'a:login:60000:x', '2']);
+  });
+
+  it.each([[''], [5], [undefined]])(
+    'rejects identifier %j without sending anything',
+    async (id) => {
+      const { limiter: l, call } = limiter();
+      await expect(l.reset(id as string)).rejects.toThrow(TypeError);
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts 0 and 1, and "0" and "1" only from a stringNumbers client', async () => {
+    for (const reply of [0, 1]) await limiter({}, async () => reply).limiter.reset('x');
+    for (const reply of ['0', '1', 2, -1, null, false, 'OK', 'QUEUED', [1], undefined]) {
+      await expect(limiter({}, async () => reply).limiter.reset('x')).rejects.toThrow(
+        'unexpected reply',
+      );
+    }
+    for (const reply of ['0', '1']) {
+      const fake = fakeClient(async () => reply, { stringNumbers: true });
+      await limiter({ client: fake.client }).limiter.reset('x');
+    }
+    const fake = fakeClient(async () => '2', { stringNumbers: true });
+    await expect(limiter({ client: fake.client }).limiter.reset('x')).rejects.toThrow(
+      'unexpected reply',
+    );
+  });
+
+  describe.each(['open', 'closed'] as const)('fail %s', (failMode) => {
+    it.each([...Object.keys(ERRORS).map((k) => [k, ERRORS[k]!] as const), ...THROWING])(
+      'throws %s once, without the callback or a retry',
+      async (_name, make) => {
+        const error = make();
+        const onError = vi.fn();
+        const { limiter: l, call } = limiter({ failMode, onError }, async () => {
+          throw error;
+        });
+        await expect(l.reset('x')).rejects.toBe(error);
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it('throws a SELECT rejection on a nonzero db without falling back to DEL', async () => {
+      const rejected = replyError('ERR DB index is out of range');
+      const fake = fakeClient(
+        async () => {
+          throw rejected;
+        },
+        { db: 9999 },
+      );
+      const onError = vi.fn();
+      const { limiter: l } = limiter({ client: fake.client, failMode, onError });
+      await expect(l.reset('x')).rejects.toBe(rejected);
+      expect(fake.call).toHaveBeenCalledTimes(1);
+      expect(fake.call.mock.calls[0]![0]).toBe('EVAL');
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe('load()', () => {
   it('sends SCRIPT LOAD with the file bytes', async () => {
     const { limiter: l, call } = limiter({}, async () => SCRIPT_SHA);

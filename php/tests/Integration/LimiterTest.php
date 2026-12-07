@@ -114,6 +114,57 @@ final class LimiterTest extends TestCase
 
     #[Test]
     #[DataProvider('kinds')]
+    public function reset_empties_a_full_bucket_and_the_next_hit_is_allowed(string $kind): void
+    {
+        $name = 'reset-' . Server::hex(4);
+        $limiter = $this->limiter(Server::client($kind), name: $name);
+        for ($i = 0; $i < 3; $i++) {
+            $limiter->hit('2001:db8::1');
+        }
+        self::assertFalse($limiter->hit('2001:db8::1')->allowed);
+        $limiter->reset('2001:db8::1');
+        self::assertSame(0, $this->admin->exists(self::key($name, 60000, '2001:db8::1')));
+        $next = $limiter->hit('2001:db8::1');
+        self::assertTrue($next->allowed);
+        self::assertSame(2, $next->remaining);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function reset_deletes_only_that_bucket_and_accepts_an_absent_or_wrongly_typed_key(string $kind): void
+    {
+        $name = 'reset-scope-' . Server::hex(4);
+        $client = Server::client($kind);
+        $this->limiter($client, name: $name)->hit('x');
+        $this->limiter($client, name: $name)->hit('y');
+        $this->limiter($client, name: $name, windowMs: 1000)->hit('x');
+        $this->limiter($client, name: $name, limit: 99)->reset('x');
+        self::assertSame(0, $this->admin->exists(self::key($name, 60000, 'x')));
+        self::assertSame(1, $this->admin->exists(self::key($name, 60000, 'y')));
+        self::assertSame(1, $this->admin->exists(self::key($name, 1000, 'x')));
+        $this->limiter($client, name: $name)->reset('absent');
+        $this->admin->set(self::key($name, 60000, 'z'), 'not a sorted set');
+        $this->limiter($client, name: $name)->reset('z');
+        self::assertSame(0, $this->admin->exists(self::key($name, 60000, 'z')));
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function reset_throws_a_refused_port_without_the_callback(string $kind, FailMode $mode): void
+    {
+        $limiter = $this->limiter(self::unconnected($kind, '127.0.0.1', 1, 1.0), $mode);
+        try {
+            $limiter->reset('x');
+            self::fail('no exception');
+        } catch (\InvalidArgumentException|\UnexpectedValueException $error) {
+            self::fail('not a client error: ' . $error->getMessage());
+        } catch (\Throwable) {
+        }
+        self::assertSame([], $this->reports);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
     public function a_denied_call_leaves_the_ttl_unchanged(string $kind): void
     {
         $name = 'ttl-' . Server::hex(4);

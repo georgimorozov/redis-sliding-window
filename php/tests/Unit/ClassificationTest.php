@@ -64,6 +64,17 @@ final class ClassificationTest extends TestCase
         self::assertSame($fake->sent[0], $fake->sent[1]);
     }
 
+    #[Test]
+    public function reset_retries_a_predis_connection_setup_failure_once(): void
+    {
+        $reports = [];
+        $fake = new FakePredis([static fn() => new StreamInitException('Connection timed out'), 1]);
+        self::limiter($fake->client, FailMode::Open, $reports)->reset('x');
+        self::assertSame([], $reports);
+        self::assertCount(2, $fake->sent);
+        self::assertSame(['DEL', 'rsw:login:60000:x'], $fake->sent[1]);
+    }
+
     /** @return iterable<string, array{\Closure(NodeConnectionInterface): \Throwable}> */
     public static function predisFailuresAfterDispatch(): iterable
     {

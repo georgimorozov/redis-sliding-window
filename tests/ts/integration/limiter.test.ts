@@ -307,6 +307,47 @@ describe(`the limiter against ${host}:${port}`, () => {
     });
   });
 
+  describe('reset()', () => {
+    it('empties a full bucket: the key is gone and the next hit is allowed with limit - 1 left', async () => {
+      const name = `reset-${hex(4)}`;
+      const l = limiter({ name, limit: 3 });
+      for (let i = 0; i < 3; i += 1) await l.hit('2001:db8::1');
+      expect((await l.hit('2001:db8::1')).allowed).toBe(false);
+      await l.reset('2001:db8::1');
+      expect(await admin.exists(keyOf(name, 60000, '2001:db8::1'))).toBe(0);
+      expect(await l.hit('2001:db8::1')).toMatchObject({ allowed: true, remaining: 2 });
+    });
+
+    it('deletes only that bucket: other identifiers, windows and names survive', async () => {
+      const name = `reset-scope-${hex(4)}`;
+      const other = `reset-other-${hex(4)}`;
+      await limiter({ name }).hit('x');
+      await limiter({ name }).hit('y');
+      await limiter({ name, windowMs: 1000 }).hit('x');
+      await limiter({ name: other }).hit('x');
+      await limiter({ name, limit: 99 }).reset('x');
+      expect(await admin.exists(keyOf(name, 60000, 'x'))).toBe(0);
+      expect(await admin.exists(keyOf(name, 60000, 'y'), keyOf(name, 1000, 'x'))).toBe(2);
+      expect(await admin.exists(keyOf(other, 60000, 'x'))).toBe(1);
+    });
+
+    it('succeeds on an absent key and removes a wrongly typed value at the bucket key', async () => {
+      const name = `reset-absent-${hex(4)}`;
+      const l = limiter({ name });
+      await l.reset('x');
+      await admin.set(keyOf(name, 60000, 'x'), 'not a sorted set');
+      await l.reset('x');
+      expect(await admin.exists(keyOf(name, 60000, 'x'))).toBe(0);
+    });
+
+    it.each(MODES)('throws an outage without the callback (fail %s)', async (failMode) => {
+      const onError = vi.fn();
+      const l = limiter({ client: client({ port: 1 }), failMode, onError });
+      await expect(l.reset('x')).rejects.toThrow();
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+
   describe('databases', () => {
     let db0: Redis;
     let db2: Redis;
@@ -373,6 +414,35 @@ describe(`the limiter against ${host}:${port}`, () => {
       expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
     });
 
+    it('reset() on db 2 deletes the db-2 bucket and leaves a same-name db-0 key alone', async () => {
+      const name = `db2-reset-${hex(4)}`;
+      const key = keyOf(name, 60000, 'x');
+      await db0.set(key, 'db0');
+      const c = client({ db: 2 });
+      const l = limiter({ client: c, name, limit: 1 });
+      await l.hit('x');
+      expect((await l.hit('x')).allowed).toBe(false);
+      await l.reset('x');
+      expect(await db2.exists(key)).toBe(0);
+      expect(await db0.get(key)).toBe('db0');
+      expect(await c.call('CLIENT', 'INFO')).toMatch(/ db=2 /);
+      expect(await l.hit('x')).toMatchObject({ allowed: true, remaining: 0 });
+    });
+
+    it('reset() after a reconnect still targets db 2', async () => {
+      const name = `db2-reset-reconnect-${hex(4)}`;
+      const key = keyOf(name, 60000, 'x');
+      await db0.set(key, 'db0');
+      const c = client({ db: 2, retryStrategy: () => 10 });
+      const l = limiter({ client: c, name });
+      await l.hit('x');
+      await admin.call('CLIENT', 'KILL', 'ID', String(await c.call('CLIENT', 'ID')));
+      await sleep(100);
+      await l.reset('x');
+      expect(await db2.exists(key)).toBe(0);
+      expect(await db0.get(key)).toBe('db0');
+    });
+
     describe.each(MODES)('an index the server rejects (fail %s)', (failMode) => {
       it('load() and hit() throw, cached or after SCRIPT FLUSH, and a db-0 bucket is untouched', async () => {
         const name = `db-bad-${hex(4)}`;
@@ -392,6 +462,20 @@ describe(`the limiter against ${host}:${port}`, () => {
         const ttl = await db0.pttl(key);
         expect(ttl).toBeGreaterThan(590_000);
         expect(ttl).toBeLessThanOrEqual(600_000);
+      });
+
+      it('reset() throws and a seeded db-0 bucket keeps its members and TTL', async () => {
+        const name = `db-bad-reset-${hex(4)}`;
+        const key = keyOf(name, 60000, 'x');
+        await db0.zadd(key, Date.now() * 1000, 'new');
+        await db0.pexpire(key, 600_000);
+        const members = await db0.zrange(key, '0', '-1', 'WITHSCORES');
+        const onError = vi.fn();
+        const l = limiter({ client: client({ db: 9999 }), name, failMode, onError });
+        await expect(l.reset('x')).rejects.toThrow(/ERR/);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.zrange(key, '0', '-1', 'WITHSCORES')).toEqual(members);
+        expect(await db0.pttl(key)).toBeGreaterThan(590_000);
       });
     });
 
@@ -414,6 +498,18 @@ describe(`the limiter against ${host}:${port}`, () => {
         await expect(l.hit('x')).rejects.toThrow(/NOPERM|permission/i);
         expect(onError).not.toHaveBeenCalled();
         expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+      });
+
+      it.each(MODES)('reset() throws and a db-0 bucket survives (fail %s)', async (failMode) => {
+        const name = `db-acl-reset-${hex(4)}`;
+        const key = keyOf(name, 60000, 'x');
+        await db0.set(key, 'db0');
+        const onError = vi.fn();
+        const c = client({ username: user, password: 'pw', db: 2 });
+        const l = limiter({ client: c, name, failMode, onError });
+        await expect(l.reset('x')).rejects.toThrow(/NOPERM|permission/i);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.get(key)).toBe('db0');
       });
     });
   });

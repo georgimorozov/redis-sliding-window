@@ -322,6 +322,102 @@ final class SlidingWindowLimiterTest extends TestCase
 
     #[Test]
     #[DataProvider('kinds')]
+    public function reset_sends_del_of_the_key_hit_builds(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, [['reply', [1, 2, 0, 60000]], ['reply', 1], ['reply', 0]]);
+        $limiter->hit('2001:db8::1');
+        $limiter->reset('2001:db8::1');
+        $limiter->reset('2001:db8::1');
+        [$hit, $del, $again] = $sent();
+        self::assertSame('rsw:login:60000:2001:db8::1', $hit[3]);
+        self::assertSame(['DEL', $hit[3]], $del);
+        self::assertSame($del, $again);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function reset_rejects_an_empty_identifier_without_sending_anything(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, []);
+        try {
+            $limiter->reset('');
+            self::fail('no exception');
+        } catch (\InvalidArgumentException $error) {
+            self::assertStringContainsString('identifier', $error->getMessage());
+        }
+        self::assertSame([], $sent());
+    }
+
+    /** @return iterable<string, array{string, mixed}> */
+    public static function badDeleteReplies(): iterable
+    {
+        foreach (Clients::KINDS as $kind) {
+            foreach (['2' => 2, '-1' => -1, 'string 1' => '1', 'OK' => 'OK', 'QUEUED' => 'QUEUED', 'null' => null, 'true' => true, 'array' => [1]] as $label => $reply) {
+                yield "{$kind} {$label}" => [$kind, $reply];
+            }
+        }
+    }
+
+    #[Test]
+    #[DataProvider('badDeleteReplies')]
+    public function reset_throws_on_any_reply_but_0_or_1(string $kind, mixed $reply): void
+    {
+        [$limiter] = $this->limiter($kind, [['reply', $reply]]);
+        $this->expectException(\UnexpectedValueException::class);
+        $this->expectExceptionMessage('unexpected reply to the bucket deletion');
+        $limiter->reset('x');
+    }
+
+    #[Test]
+    public function reset_throws_when_phpredis_returns_false_without_a_recorded_error(): void
+    {
+        [$limiter] = $this->limiter('phpredis', [static fn(): array => [null, null]]);
+        $this->expectException(\UnexpectedValueException::class);
+        $limiter->reset('x');
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function reset_throws_every_client_error_once_without_the_callback(string $kind, FailMode $mode): void
+    {
+        $class = $kind === 'predis' ? \Predis\Response\ServerException::class : \RedisException::class;
+        foreach (['LOADING loading', 'BUSY busy', 'READONLY replica', 'MASTERDOWN down', 'NOPERM no', 'WRONGPASS wrong', 'ERR DB index is out of range'] as $reply) {
+            [$limiter, $sent] = $this->limiter($kind, [['error', $reply]], $mode);
+            try {
+                $limiter->reset('x');
+                self::fail('no exception');
+            } catch (\Throwable $error) {
+                self::assertInstanceOf($class, $error);
+                self::assertSame($reply, $error->getMessage());
+            }
+            self::assertCount(1, $sent());
+        }
+        $connection = $kind === 'predis'
+            ? static fn(\Predis\Connection\NodeConnectionInterface $c): \Throwable => new \Predis\TimeoutException($c)
+            : static fn(): array => [new \RedisException('read error on connection'), null];
+        [$limiter, $sent] = $this->limiter($kind, [$connection], $mode);
+        try {
+            $limiter->reset('x');
+            self::fail('no exception');
+        } catch (\Throwable $error) {
+            self::assertInstanceOf($kind === 'predis' ? \Predis\TimeoutException::class : \RedisException::class, $error);
+        }
+        self::assertCount(1, $sent());
+        self::assertSame([], $this->reports);
+    }
+
+    #[Test]
+    public function reset_and_its_key_helper_mark_the_identifier_sensitive(): void
+    {
+        foreach (['reset', 'key'] as $method) {
+            $parameter = (new \ReflectionMethod(SlidingWindowLimiter::class, $method))->getParameters()[0];
+            self::assertSame('identifier', $parameter->getName());
+            self::assertCount(1, $parameter->getAttributes(\SensitiveParameter::class));
+        }
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
     public function load_sends_script_load_with_the_files_bytes(string $kind): void
     {
         $source = (string) file_get_contents(__DIR__ . '/../../../lua/sliding-window.lua');
