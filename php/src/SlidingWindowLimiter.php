@@ -70,10 +70,7 @@ final class SlidingWindowLimiter
     /** Records one request for $identifier if the window has room. */
     public function hit(#[\SensitiveParameter] string $identifier): Result
     {
-        if ($identifier === '') {
-            throw new \InvalidArgumentException('redis-sliding-window: identifier must be a non-empty string');
-        }
-        $key = $this->prefix . $this->name . ':' . $this->windowMs . ':' . $identifier;
+        $key = $this->key($identifier);
         $args = ['1', $key, (string) $this->limit, (string) $this->windowMs, bin2hex(random_bytes(16))];
         try {
             $reply = $this->adapter->call(['EVALSHA', Script::sha(), ...$args]);
@@ -106,6 +103,28 @@ final class SlidingWindowLimiter
             self::after($resetAfterMs),
             false,
         );
+    }
+
+    /**
+     * Deletes the bucket for $identifier (this limiter's prefix, name and window). Every error throws, in both
+     * failure modes, and onError never runs (docs/design.md, "Resetting a bucket"). A timeout leaves the
+     * outcome unknown: the server may still have deleted the bucket.
+     */
+    public function reset(#[\SensitiveParameter] string $identifier): void
+    {
+        $reply = $this->adapter->call(['DEL', $this->key($identifier)]);
+        if ($reply !== 0 && $reply !== 1) {
+            throw new \UnexpectedValueException('redis-sliding-window: unexpected reply to the bucket deletion');
+        }
+    }
+
+    private function key(#[\SensitiveParameter] string $identifier): string
+    {
+        if ($identifier === '') {
+            throw new \InvalidArgumentException('redis-sliding-window: identifier must be a non-empty string');
+        }
+
+        return $this->prefix . $this->name . ':' . $this->windowMs . ':' . $identifier;
     }
 
     /** @return array{int, int, int, int} */

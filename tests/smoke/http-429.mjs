@@ -1,4 +1,5 @@
-// Smoke: a consumer's HTTP server answers 429 with Retry-After once the limit is reached.
+// Smoke: a consumer's HTTP server answers 429 with Retry-After once the limit is reached, and a reset (as after a
+// successful sign-in, POST /signed-in) lets the client through again.
 // Runs from a directory where the packed tarball and ioredis are installed (tests/smoke/run-consumer.sh).
 import assert from 'node:assert/strict';
 import console from 'node:console';
@@ -27,6 +28,12 @@ const limiter = new SlidingWindowLimiter({
 await limiter.load();
 
 const server = createServer(async (request, response) => {
+  if (request.url === '/signed-in') {
+    await limiter.reset(request.socket.remoteAddress ?? 'unknown');
+    response.writeHead(204);
+    response.end();
+    return;
+  }
   const result = await limiter.hit(request.socket.remoteAddress ?? 'unknown');
   if (!result.allowed) {
     response.writeHead(429, { 'Retry-After': String(retryAfterSeconds(result)) });
@@ -51,7 +58,16 @@ try {
   assert.deepEqual(statuses, [200, 200, 429]);
   assert.match(retryAfter ?? '', /^\d+$/);
   assert.ok(Number(retryAfter) >= 59 && Number(retryAfter) <= 60, `Retry-After ${retryAfter}`);
-  console.log(`http-429: statuses ${statuses.join(', ')}; Retry-After ${retryAfter}`);
+  const signedIn = await globalThis.fetch(`${url}signed-in`, { method: 'POST' });
+  await signedIn.text();
+  assert.equal(signedIn.status, 204);
+  const after = await globalThis.fetch(url);
+  await after.text();
+  assert.equal(after.status, 200);
+  assert.equal(after.headers.get('ratelimit-remaining'), '1');
+  console.log(
+    `http-429: statuses ${statuses.join(', ')}; Retry-After ${retryAfter}; after reset 200`,
+  );
 } finally {
   server.close();
   redis.disconnect();

@@ -67,6 +67,8 @@ const NAME_PATTERN = /^[^:]*[^:0-9][^:]*$/;
 const PREFIX_PATTERN = /^([^:]*[^:0-9][^:]*:)*$/;
 const WARNING_CODE = 'RSW_ON_ERROR_FAILED';
 const SELECT_PROBE = "redis.call('SELECT', ARGV[1]) return 1";
+/** reset() on a database other than 0: SELECT first and uncaught, so a rejected index deletes nothing. */
+const SELECT_DEL = "redis.call('SELECT', ARGV[1]) return redis.call('DEL', KEYS[1])";
 
 type ScriptReply = readonly [
   allowed: number,
@@ -187,10 +189,7 @@ export class SlidingWindowLimiter {
 
   /** Records one request for `identifier` if the window has room. */
   async hit(identifier: string): Promise<LimitResult> {
-    if (typeof identifier !== 'string' || identifier === '') {
-      throw new TypeError('redis-sliding-window: identifier must be a non-empty string');
-    }
-    const key = `${this.#prefix}${this.#name}:${this.#windowMs}:${identifier}`;
+    const key = this.#keyOf(identifier);
     const nonce = randomBytes(16).toString('hex');
     const args = [1, key, String(this.#limit), String(this.#windowMs), nonce, ...this.#dbArgs];
     let reply: unknown;
@@ -217,6 +216,30 @@ export class SlidingWindowLimiter {
       resetAt: new Date(Date.now() + resetAfterMs),
       degraded: false,
     };
+  }
+
+  /**
+   * Deletes the bucket for `identifier` (this limiter's prefix, name and window). Every error throws, in both
+   * failure modes, and onError never runs (docs/design.md, "Resetting a bucket"). A timeout leaves the outcome
+   * unknown: the server may still have deleted the bucket.
+   */
+  async reset(identifier: string): Promise<void> {
+    const key = this.#keyOf(identifier);
+    const reply =
+      this.#dbArgs.length > 0
+        ? await this.#client.call('EVAL', SELECT_DEL, 1, key, ...this.#dbArgs)
+        : await this.#client.call('DEL', key);
+    const count = this.#acceptStrings && (reply === '0' || reply === '1') ? Number(reply) : reply;
+    if (count !== 0 && count !== 1) {
+      throw new Error('redis-sliding-window: unexpected reply to the bucket deletion');
+    }
+  }
+
+  #keyOf(identifier: string): string {
+    if (typeof identifier !== 'string' || identifier === '') {
+      throw new TypeError('redis-sliding-window: identifier must be a non-empty string');
+    }
+    return `${this.#prefix}${this.#name}:${this.#windowMs}:${identifier}`;
   }
 
   #parseReply(reply: unknown): ScriptReply {

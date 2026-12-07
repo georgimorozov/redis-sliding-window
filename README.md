@@ -75,6 +75,11 @@ if (!result.allowed) {
 `hit()` returns `{ allowed, remaining, retryAfterMs, resetAfterMs, resetAt, degraded }`. `retryAfterSeconds()`
 rounds `retryAfterMs` up to whole seconds (at least 1 when denied, 0 when allowed).
 
+`await loginLimiter.reset(clientIp)` deletes that identifier's bucket (for example after a successful sign-in),
+so its next `hit()` starts a fresh window. It validates the identifier like `hit()` and resolves to nothing. It
+throws on every error, outages included, in both failure modes, and never calls `onError`: see "Resetting a
+bucket" below.
+
 ### Express
 
 ```ts
@@ -174,6 +179,14 @@ if (!$result->allowed) {
 }
 ```
 
+After a successful sign-in, and only then, clear that client's bucket:
+
+```php
+if ($signedIn) {
+    $limiter->reset($_SERVER['REMOTE_ADDR']); // deletes that bucket; throws on every error, outages included
+}
+```
+
 In Laravel the service provider is auto-discovered. Define limiters in `config/redis-sliding-window.php`, then:
 
 ```php
@@ -204,6 +217,29 @@ the caller is unauthenticated: sign-in links, password resets, SMS, contact form
 timeout does not tell whether the script ran, so a degraded request may still count. Details: `docs/design.md`,
 "Failure policy".
 
+### Resetting a bucket
+
+`reset(identifier)` (PHP `reset(string $identifier): void`) sends `DEL` for exactly the bucket `hit()` uses: this
+limiter's prefix, name and window plus the identifier. The limit is not part of the key, so limiters that differ
+only in their limit share the bucket; other identifiers, windows and names are untouched. An absent key is not an
+error.
+
+- **Every error throws, in both modes.** An outage, a timeout or a server error rejects (TypeScript) or throws
+  (PHP) with the client's error; `onError` and Laravel's degraded-result warning never run, so handle and log the
+  failure yourself. A deletion that silently "succeeded" during an outage would leave history the caller thinks
+  is gone. If resetting is not essential to the request (say, after a successful sign-in), catch the error rather
+  than failing the request over a cache blip.
+- **Success means** the server acknowledged deleting the key, or that it was absent, when the command ran. A hit
+  arriving right after can recreate it. Replicas, persistence files and backups follow the server's own rules.
+- **A timeout leaves the outcome unknown**: the server may still have deleted the bucket. The library never
+  retries, but a client resend (ioredis `autoResendUnfulfilledCommands`) or an application retry deletes again,
+  which also erases any hits recorded in between.
+- Permissions: `DEL` on the key; an ioredis limiter on a `db` other than 0 sends `EVAL` with a script that runs
+  `SELECT` then `DEL`, so it needs `EVAL` and `SELECT` too. A rejected `SELECT` deletes nothing.
+
+It resets the limiter's current history; it is not an erasure of the identifier from other limiters, old windows
+or backups.
+
 ## Connections
 
 The library never opens connections; you pass a client. Use one long-lived client per process (ioredis), or
@@ -232,7 +268,7 @@ window suits those better.
 - One node: a standalone server or a primary, Redis 7.2+ or Valkey 7.2+. No Cluster clients in v1.
 - ioredis: no `keyPrefix`; any `db` (v1.1.0+). For a `db` other than 0 the script selects that database itself on
   every call, so a failed connection `SELECT` never counts in database 0; an index the server rejects throws from
-  `load()` and `hit()`. Predis and phpredis: no client-level key prefix.
+  `load()`, `hit()` and `reset()`. Predis and phpredis: no client-level key prefix.
 - One hit per call (no weighted hits) and no read-only check.
 - Durability is the server's own: a restart without persistence forgets the windows.
 
@@ -242,20 +278,21 @@ window suits those better.
 flowchart LR
   app_ts["Node.js app"] --> ts["TypeScript package (src/)"]
   app_php["PHP app"] --> php["PHP package (php/src/)"]
-  ts -->|"ioredis: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT; db not 0 passed as ARGV[4]"| server[("Redis or Valkey")]
+  ts -->|"ioredis hit: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT, db not 0 passed as ARGV[4]; reset: DEL (db 0) or EVAL SELECT then DEL (db not 0)"| server[("Redis or Valkey")]
   app_laravel["Laravel app"] -->|"sliding-window:name middleware"| laravel["Laravel integration (php/src/Laravel/)"]
   laravel -->|"Limiters registry, config/redis-sliding-window.php"| php
   laravel -->|"degraded result: add() a marker, 1 per minute per limiter"| warn_store[("Laravel cache store (warning_store, default file)")]
   laravel -->|"degraded warning"| logger["Laravel logger"]
-  php -->|"Predis or phpredis: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT"| server
+  php -->|"Predis or phpredis hit: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT; reset: DEL"| server
   lua["lua/sliding-window.lua"] -.->|"same script text"| ts
   lua -.->|"same script text"| php
   vectors["tests/vectors/"] -.->|"same conformance cases"| ts
   vectors -.-> php
 ```
 
-Each call runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
+Each `hit()` runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
 database inside the script, failing before any bucket access if the server rejects it; then it reads the server's clock, drops entries older than the window, and either
-records the request or reports when to retry.
+records the request or reports when to retry. `reset()` does not run the script: it sends `DEL` for the bucket's
+key, or, with ioredis on a database other than 0, a small `EVAL` that selects that database and then deletes the key.
 
 License: MIT.

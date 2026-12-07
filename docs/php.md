@@ -39,6 +39,18 @@ if (!$result->allowed) {
 - With fail open, `hit()` never throws on an outage (connect, timeout, `LOADING`, `BUSY`, `MASTERDOWN`,
   `READONLY`): it returns an allowed, degraded result and calls `onError`. A server reply that rejects the
   credentials or the configuration throws in both modes.
+- `reset($identifier)` deletes that identifier's bucket, so its next `hit()` starts a fresh window. Call it only
+  after the action the limit protects has succeeded, for example a successful sign-in:
+
+  ```php
+  if ($signedIn) {
+      $limiter->reset($_SERVER['REMOTE_ADDR']);
+  }
+  ```
+
+  It validates the identifier like `hit()` and returns nothing. It throws the client's error on every failure,
+  outages included, in both failure modes, and never calls `onError`. In Laravel, get the limiter from the
+  `Limiters` registry: `->get('login')->reset($identifier)`.
 
 ## Connections
 
@@ -99,4 +111,5 @@ minute per limiter: the first degraded result takes a marker in the cache store 
 `file`, never Redis (the Redis that is down would decide whether to log). It is best effort: the marker is per
 cache directory or host, so N servers log up to N warnings a minute, and a store that fails or cannot confirm the
 marker logs anyway (a failure adds `warning_store` and the store's `exception` to the warning's context). `'warning_store' => null` logs every degraded result. For other keys, resolve
-`GeorgiMorozov\RedisSlidingWindow\Laravel\Limiters` and call `->get('login')->hit($identifier)`.
+`GeorgiMorozov\RedisSlidingWindow\Laravel\Limiters` and call `->get('login')->hit($identifier)`
+(or `->reset($identifier)` after a successful sign-in).
