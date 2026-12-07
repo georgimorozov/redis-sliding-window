@@ -47,7 +47,7 @@ PHP (8.3+, 64-bit, Predis 3.7+ or phpredis 6.3+), with a VCS repository in `comp
 import { Redis } from 'ioredis';
 import { SlidingWindowLimiter, retryAfterSeconds } from 'redis-sliding-window';
 
-// One long-lived client for the whole process (database 0, no keyPrefix).
+// One long-lived client for the whole process (any database, no keyPrefix).
 const redis = new Redis({ host: '127.0.0.1', port: 6379, commandTimeout: 1000 });
 
 export const loginLimiter = new SlidingWindowLimiter({
@@ -230,7 +230,9 @@ window suits those better.
 ## Limits
 
 - One node: a standalone server or a primary, Redis 7.2+ or Valkey 7.2+. No Cluster clients in v1.
-- ioredis: database 0 and no `keyPrefix`. Predis and phpredis: no client-level key prefix.
+- ioredis: no `keyPrefix`; any `db` (v1.1.0+). For a `db` other than 0 the script selects that database itself on
+  every call, so a failed connection `SELECT` never counts in database 0; an index the server rejects throws from
+  `load()` and `hit()`. Predis and phpredis: no client-level key prefix.
 - One hit per call (no weighted hits) and no read-only check.
 - Durability is the server's own: a restart without persistence forgets the windows.
 

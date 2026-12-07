@@ -101,13 +101,13 @@ final class LimiterTest extends TestCase
     #[Test]
     public function an_entry_exactly_window_ms_old_is_pruned_and_one_1_ms_younger_counts(): void
     {
-        $fixed = str_replace("redis.call('TIME')", '{ARGV[4], ARGV[5]}', Script::source());
+        $fixed = str_replace("redis.call('TIME')", '{ARGV[5], ARGV[6]}', Script::source());
         self::assertNotSame(Script::source(), $fixed);
         $key = 'rsw-itest:boundary-' . Server::hex(4) . ':1000:x';
         $now = 1_800_000_000_000_000;
         $this->admin->zadd($key, [(string) 'exactly-window-old' => $now - 1_000_000, 'one-ms-younger' => $now - 999_000]);
         $this->admin->pexpire($key, 60000);
-        $reply = $this->admin->eval($fixed, 1, $key, '1', '1000', Server::hex(16), (string) intdiv($now, 1_000_000), '0');
+        $reply = $this->admin->eval($fixed, 1, $key, '1', '1000', Server::hex(16), '0', (string) intdiv($now, 1_000_000), '0');
         self::assertSame([0, 0, 1, 1], $reply);
         self::assertSame(['one-ms-younger'], $this->admin->zrange($key, 0, -1));
     }

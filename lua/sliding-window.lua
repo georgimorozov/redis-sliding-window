@@ -1,6 +1,14 @@
 -- redis-sliding-window: one atomic sliding-window (sliding log) check. Contract: docs/design.md.
--- KEYS[1] bucket key; ARGV[1] limit; ARGV[2] windowMs; ARGV[3] nonce. The callers validate the inputs.
--- Returns {allowed, remaining, retryAfterMs, resetAfterMs}.
+-- KEYS[1] bucket key; ARGV[1] limit; ARGV[2] windowMs; ARGV[3] nonce; optional ARGV[4] database index.
+-- The callers validate the inputs. Returns {allowed, remaining, retryAfterMs, resetAfterMs}.
+
+-- First, before any read or write: an uncaught SELECT. A rejected index (or a denied SELECT) aborts the
+-- script here, so no bucket in the connection's database is read, pruned or recorded. The SELECT changes
+-- only the script's own context; the caller's connection keeps its database.
+if ARGV[4] then
+  redis.call('SELECT', ARGV[4])
+end
+
 local key = KEYS[1]
 local limit = tonumber(ARGV[1])
 local window_ms = tonumber(ARGV[2])

@@ -11,8 +11,8 @@ vectors, plus a thin Laravel integration; an explicit fail-open or fail-closed c
 Valkey 7.2+, through a client connected to one node (a standalone server or a primary).
 
 Not in v1: cluster clients, other algorithms, weighted hits, read-only checks, a node-redis adapter, registry
-publishing (RSW-6), callback throttling, durability beyond the server's own, ioredis databases other than 0,
-client-level key prefixes.
+publishing (RSW-6), callback throttling, durability beyond the server's own, client-level key prefixes. ioredis databases other than 0
+are supported since v1.1.0 (RSW-18; "Databases" below).
 
 ## Layout
 
@@ -78,8 +78,15 @@ instead of a catch-all; no default fail mode.
 | `ARGV[1]` | `limit` | decimal integer, 1 to 2^53 - 1 |
 | `ARGV[2]` | `windowMs` | decimal integer, 1 to 31536000000 (365 days) |
 | `ARGV[3]` | nonce | 32 lowercase hex characters: 16 CSPRNG bytes, new for every `hit()` |
+| `ARGV[4]` | database index, optional | decimal integer; absent: the connection's database |
 
 The packages validate inputs; the script trusts them.
+
+- Database: when `ARGV[4]` is present, the script's first command is an uncaught `redis.call('SELECT', ARGV[4])`,
+  before `TIME` and before any bucket read or write. A rejected index or a denied `SELECT` aborts the script there,
+  so nothing in any database is read, pruned or recorded. The `SELECT` changes only the script's own context: the
+  caller's connection keeps its database (Redis 7.2, Valkey 7.2 and 9.1). Effects replication and AOF carry each
+  write with its real database.
 
 - Clock: `TIME` gives seconds and microseconds; `now` stays below 2^53, so it is exact as a Lua number and as a
   sorted-set score. Numbers passed to commands are exact integer decimal strings, never Lua's default formatting
@@ -120,7 +127,10 @@ The script cache is volatile (restart, failover, `SCRIPT FLUSH`).
 - `load()` sends `SCRIPT LOAD <script>` and throws unless the reply is the package's SHA. It never applies the
   failure policy: any error throws, so a wrong password, a missing ACL permission or an unreachable server fails
   the deploy. Call it once at startup.
-- `hit()` sends `EVALSHA <sha> 1 <key> <limit> <windowMs> <nonce>`; on `NOSCRIPT` it sends the same call once as
+- TypeScript, for an ioredis `db` other than 0: `load()` then also sends `EVAL "redis.call('SELECT', ARGV[1]) return 1" 0 <db>`,
+  so a rejected index or a denied `SELECT` fails the deploy.
+- `hit()` sends `EVALSHA <sha> 1 <key> <limit> <windowMs> <nonce>` (TypeScript adds `<db>` when the ioredis `db` is
+  not 0); on `NOSCRIPT` it sends the same call once as
   `EVAL`, with the same nonce. `NOSCRIPT` never reaches the failure policy; a failure of that `EVAL` is classified
   normally. The packages send these commands themselves, so every adapter sends the same sequence.
 
@@ -139,7 +149,7 @@ Validation errors are programming errors: they throw in both modes and never rea
 
 | Input | Rule | TypeScript | PHP |
 |---|---|---|---|
-| `client` | TS: an ioredis `Redis` (not `Cluster`) whose `options.db` is `undefined` or `0` and whose `options.keyPrefix` is unset or empty. PHP: a Predis `ClientInterface` whose `getConnection()` is a `NodeConnectionInterface` other than `RelayConnection` (no cluster, replication or aggregate) and whose `prefix` option is unset or an empty `KeyPrefixProcessor`; or a phpredis `\Redis` whose `OPT_PREFIX` is unset or empty (read again on the first call when phpredis cannot read options after a failed connect) | `TypeError` | `InvalidArgumentException` |
+| `client` | TS: an ioredis `Redis` (not `Cluster`) whose `options.db` is `undefined` or an integer from 0 to 2^53 - 1 (read once, at construction) and whose `options.keyPrefix` is unset or empty. PHP: a Predis `ClientInterface` whose `getConnection()` is a `NodeConnectionInterface` other than `RelayConnection` (no cluster, replication or aggregate) and whose `prefix` option is unset or an empty `KeyPrefixProcessor`; or a phpredis `\Redis` whose `OPT_PREFIX` is unset or empty (read again on the first call when phpredis cannot read options after a failed connect) | `TypeError` | `InvalidArgumentException` |
 | `name` | as in "Buckets and keys" | `TypeError` | `InvalidArgumentException` |
 | `limit` | integer, 1 to 2^53 - 1 | `TypeError` | `InvalidArgumentException` |
 | `windowMs` | integer, 1 to 31536000000 | `TypeError` | `InvalidArgumentException` |
@@ -148,9 +158,18 @@ Validation errors are programming errors: they throw in both modes and never rea
 | `prefix` | as in "Buckets and keys", default `rsw:` | `TypeError` | `InvalidArgumentException` |
 | `identifier` | non-empty string | the promise rejects with `TypeError` | `InvalidArgumentException` |
 
-- Why ioredis database 0 only: ioredis reports a failed `SELECT` only on its `error` event and keeps running
-  commands on database 0, so a wrong `db` would silently enforce limits in another database. A client switched with
-  `SELECT` at run time is unsupported.
+- Databases (ioredis): ioredis reports a failed connection `SELECT` only on its `error` event and keeps running
+  commands on database 0, so the limiter does not trust the connection's database. For a `db` other than 0 it
+  sends the index with every call and the script selects it itself (see "The Lua script"): a limiter on
+  `new Redis({ db: 2 })` counts in database 2 whatever the connection selected, and an index the server rejects
+  (above `databases`) or a `SELECT` the ACL denies is a server error reply, which throws from `load()` and `hit()`
+  in both modes. It never reads, prunes or records a bucket in database 0. Guarantee, precisely: a failed in-script
+  `SELECT` touches no bucket; an observed rejection throws; a timeout or lost connection that hides the reply is an
+  outage and follows the failure policy ("Observed rejections only"). `load()` is a startup check, not a lasting
+  certificate: every `hit()` selects again. With `db` unset or 0 the script gets no database argument and runs in
+  the connection's database, as in v1.0.0; a client switched with `SELECT` at run time stays unsupported. The
+  script's bytes changed in v1.1.0, so its SHA did too. The PHP package sends no database argument: Predis and
+  phpredis select their database on the connection.
 - Why no client key prefix: whether a client prefixes script keys is not documented for every client, and buckets
   must have the same physical key in both languages.
 - PHP must be 64-bit (`php-64bit` in composer.json): limits up to 2^53 - 1 and microsecond scores need 64-bit
@@ -399,8 +418,12 @@ Integration (real server):
 - Credentials (`requirepass`): a wrong password throws from `hit()` and `load()` in both modes, with no callback.
   phpredis: a reconnect refused by the server's reply throws; a reconnect whose connection is lost while waiting
   for the `AUTH` reply, or the `SELECT` reply, degrades in both modes.
-- Database: ioredis `db` other than 0 never reaches the server; Predis `database` 99 throws in both modes; no
-  limiter call succeeds against another database.
+- Database: Predis `database` 99 throws in both modes. ioredis `db` 2: allows and denies there, 40 concurrent
+  hits with limit 7 allow exactly 7, the buckets are in database 2 and none in database 0, and it still counts in
+  database 2 after a reconnect. ioredis `db` 9999 (above `databases`): `load()` and `hit()` throw in both modes,
+  with the script cached and after `SCRIPT FLUSH`, without the callback, and a database-0 bucket keeps its members
+  and TTL. A user whose ACL denies `SELECT`: `hit()` throws, nothing recorded in database 0. A script call with
+  `ARGV[4]` leaves the caller's connection on its own database for the next argument-less call.
 
 Smoke: RSW-2 adds the gate's `smoke` command (`scripts/docker-test.sh smoke`) and the consumer scenario scripts in
 `tests/smoke/`, run from the packed tarball; RSW-3 adds `tests/smoke/php/`, run from the `composer archive` of the package.

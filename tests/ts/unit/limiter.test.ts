@@ -113,8 +113,13 @@ describe('validation', () => {
     ['a client without call', { isCluster: false, options: {} }],
     ['a client without options', { isCluster: false, call: noop }],
     ['a non-object client', 'redis://localhost'],
-    ['ioredis db 1', { isCluster: false, options: { db: 1 }, call: noop }],
-    ['ioredis db 99', { isCluster: false, options: { db: 99 }, call: noop }],
+    ['ioredis db -1', { isCluster: false, options: { db: -1 }, call: noop }],
+    ['ioredis db 1.5', { isCluster: false, options: { db: 1.5 }, call: noop }],
+    ['ioredis db "2"', { isCluster: false, options: { db: '2' }, call: noop }],
+    ['ioredis db null', { isCluster: false, options: { db: null }, call: noop }],
+    ['ioredis db NaN', { isCluster: false, options: { db: Number.NaN }, call: noop }],
+    ['ioredis db Infinity', { isCluster: false, options: { db: Infinity }, call: noop }],
+    ['ioredis db 2^53', { isCluster: false, options: { db: 2 ** 53 }, call: noop }],
     ['a non-empty keyPrefix', { isCluster: false, options: { keyPrefix: 'app:' }, call: noop }],
   ])('rejects %s with a TypeError', (name, client) => {
     if (name === 'a missing options object') {
@@ -129,6 +134,13 @@ describe('validation', () => {
   it('accepts db 0 and an empty keyPrefix', () => {
     const client = { isCluster: false, options: { db: 0, keyPrefix: '' }, call: noop };
     expect(() => limiter({ client })).not.toThrow();
+  });
+
+  it('accepts db 2 and db 2^53 - 1', () => {
+    for (const db of [2, Number.MAX_SAFE_INTEGER]) {
+      const client = { isCluster: false, options: { db }, call: noop };
+      expect(() => limiter({ client })).not.toThrow();
+    }
   });
 
   it.each([
@@ -188,6 +200,48 @@ describe('hit()', () => {
     expect(first?.[6]).toMatch(/^[0-9a-f]{32}$/);
     expect(second?.[6]).toMatch(/^[0-9a-f]{32}$/);
     expect(first?.[6]).not.toBe(second?.[6]);
+  });
+
+  it('sends no database argument for db 0 or an unset db', async () => {
+    for (const options of [{}, { db: 0 }]) {
+      const fake = fakeClient(undefined, options);
+      await limiter({ client: fake.client }).limiter.hit('x');
+      expect(fake.call.mock.calls[0]).toHaveLength(7);
+    }
+  });
+
+  it('sends the database read at construction as ARGV[4], through EVALSHA and the EVAL fallback', async () => {
+    const fake = fakeClient(
+      async (command) => {
+        if (command === 'EVALSHA') throw replyError('NOSCRIPT No matching script.');
+        return [1, 2, 0, 60000];
+      },
+      { db: 2 },
+    );
+    const l = limiter({ client: fake.client }).limiter;
+    (fake.client.options as { db: number }).db = 5; // later changes do not move the limiter
+    await l.hit('x');
+    const [evalsha, evalCall] = fake.call.mock.calls;
+    expect(evalsha).toHaveLength(8);
+    expect(evalsha?.[7]).toBe('2');
+    expect(evalCall?.[0]).toBe('EVAL');
+    expect(evalCall?.slice(2)).toEqual(evalsha?.slice(2));
+  });
+
+  it('throws a SELECT rejection in both modes without calling onError', async () => {
+    for (const failMode of ['open', 'closed']) {
+      const onError = vi.fn();
+      const rejected = replyError('ERR DB index is out of range');
+      const fake = fakeClient(
+        async () => {
+          throw rejected;
+        },
+        { db: 9999 },
+      );
+      const l = limiter({ client: fake.client, failMode, onError }).limiter;
+      await expect(l.hit('x')).rejects.toBe(rejected);
+      expect(onError).not.toHaveBeenCalled();
+    }
   });
 
   it('uses the default prefix rsw:', async () => {
@@ -475,6 +529,29 @@ describe('load()', () => {
     const { limiter: l, call } = limiter({}, async () => SCRIPT_SHA);
     await l.load();
     expect(call).toHaveBeenCalledWith('SCRIPT', 'LOAD', LUA);
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it('for a database other than 0, probes SELECT with that index after SCRIPT LOAD', async () => {
+    const fake = fakeClient(async (command) => (command === 'SCRIPT' ? SCRIPT_SHA : 1), { db: 2 });
+    await limiter({ client: fake.client }).limiter.load();
+    expect(fake.call).toHaveBeenCalledTimes(2);
+    const probe = fake.call.mock.calls[1]!;
+    expect(probe[0]).toBe('EVAL');
+    expect(probe[1]).toContain("redis.call('SELECT', ARGV[1])");
+    expect(probe.slice(2)).toEqual([0, '2']);
+  });
+
+  it('throws the probe rejection', async () => {
+    const rejected = replyError('ERR DB index is out of range');
+    const fake = fakeClient(
+      async (command) => {
+        if (command === 'SCRIPT') return SCRIPT_SHA;
+        throw rejected;
+      },
+      { db: 9999 },
+    );
+    await expect(limiter({ client: fake.client }).limiter.load()).rejects.toBe(rejected);
   });
 
   it('throws on a different SHA', async () => {
