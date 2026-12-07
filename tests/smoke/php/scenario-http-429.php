@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 // Smoke: a PHP app behind the built-in web server answers 200, 200, then 429 with a Retry-After of 59 to 60
-// seconds, with Predis and with phpredis.
+// seconds, and 200 again after POST /signed-in resets the bucket, with Predis and with phpredis.
 
 require __DIR__ . '/clients.php';
 
@@ -38,7 +38,12 @@ foreach (['predis', 'phpredis'] as $kind) {
         }
         check($statuses === [200, 200, 429], "{$kind}: statuses " . implode(', ', $statuses));
         check($retryAfter !== null && preg_match('/^\d+$/', $retryAfter) === 1 && (int) $retryAfter >= 59 && (int) $retryAfter <= 60, "{$kind}: Retry-After " . var_export($retryAfter, true));
-        echo "http-429 ({$kind}): statuses " . implode(', ', $statuses) . "; Retry-After {$retryAfter}\n";
+        $context = stream_context_create(['http' => ['ignore_errors' => true, 'timeout' => 5, 'method' => 'POST']]);
+        check(file_get_contents("http://127.0.0.1:{$port}/signed-in", false, $context) !== false, "{$kind}: reset request failed");
+        check(preg_match('#^HTTP/\S+ 204#', $http_response_header[0]) === 1, "{$kind}: reset answered {$http_response_header[0]}");
+        $body = file_get_contents("http://127.0.0.1:{$port}/", false, stream_context_create(['http' => ['ignore_errors' => true, 'timeout' => 5]]));
+        check($body !== false && preg_match('#^HTTP/\S+ 200#', $http_response_header[0]) === 1, "{$kind}: after reset {$http_response_header[0]}");
+        echo "http-429 ({$kind}): statuses " . implode(', ', $statuses) . "; Retry-After {$retryAfter}; after reset 200\n";
     } finally {
         proc_terminate($server);
         fclose($pipes[2]);

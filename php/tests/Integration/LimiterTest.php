@@ -153,13 +153,15 @@ final class LimiterTest extends TestCase
     public function reset_throws_a_refused_port_without_the_callback(string $kind, FailMode $mode): void
     {
         $limiter = $this->limiter(self::unconnected($kind, '127.0.0.1', 1, 1.0), $mode);
+        $caught = null;
         try {
             $limiter->reset('x');
-            self::fail('no exception');
-        } catch (\InvalidArgumentException|\UnexpectedValueException $error) {
-            self::fail('not a client error: ' . $error->getMessage());
-        } catch (\Throwable) {
+        } catch (\Throwable $error) {
+            $caught = $error;
         }
+        self::assertNotNull($caught, 'reset() did not throw');
+        self::assertNotInstanceOf(\InvalidArgumentException::class, $caught);
+        self::assertNotInstanceOf(\UnexpectedValueException::class, $caught);
         self::assertSame([], $this->reports);
     }
 

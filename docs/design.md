@@ -156,7 +156,9 @@ validation (PHP: a private helper whose parameter is `#[\SensitiveParameter]`, l
 Scope: `(prefix, name, windowMs, identifier)`; the limit is not in the key, so limiters differing only in their
 limit share it. The identifier is used as given: no trimming, escaping, hashing or wildcards. `DEL` removes any
 value at the key, a wrongly typed one included. `DEL` rather than `UNLINK`: the minimal command and ACL surface;
-a bucket holds at most `limit` small members, so synchronous freeing is the deliberate trade-off.
+`DEL` on a sorted set is O(M) in its members and frees them synchronously. A bucket usually holds at most `limit`
+small members, but one written under a higher previous limit (the limit is not in the key) can hold more until they
+age out; synchronous freeing of the whole bucket is still the deliberate trade-off.
 
 - Failure policy: none. Every error throws in both modes (connection, timeout, `LOADING`/`BUSY`/`READONLY`,
   `NOPERM`, a rejected `SELECT`), like `load()`, and `onError` never runs: the callback describes a degraded hit
@@ -471,6 +473,9 @@ Integration (real server):
   only); the phpredis deferred `OPT_PREFIX` check runs before `DEL`; PHP `reset()` and the key helper mark the
   identifier `#[\SensitiveParameter]`. TypeScript `db` 2 sends the `SELECT`-then-`DEL` `EVAL` with the index read at
   construction; a rejected `SELECT` throws without a plain `DEL`.
+- Feature (TypeScript db 0 and db 2; PHP Predis and phpredis): a full bucket reset leaves no key and the next hit is
+  allowed with `limit - 1` remaining. Smoke: both HTTP 429 consumer scenarios reset through `POST /signed-in` and
+  get 200 again.
 - Integration, all three servers: a full bucket reset leaves no key and the next hit is allowed with `limit - 1`
   remaining; other identifiers and windows (and, TypeScript, names) survive a reset from a limiter with another
   limit; an absent key and a wrongly typed value both succeed (the value is gone); a refused port throws in both

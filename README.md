@@ -177,8 +177,14 @@ if (!$result->allowed) {
     header('Retry-After: ' . $result->retryAfterSeconds());
     exit;
 }
+```
 
-$limiter->reset($_SERVER['REMOTE_ADDR']); // deletes that bucket; throws on every error, outages included
+After a successful sign-in, and only then, clear that client's bucket:
+
+```php
+if ($signedIn) {
+    $limiter->reset($_SERVER['REMOTE_ADDR']); // deletes that bucket; throws on every error, outages included
+}
 ```
 
 In Laravel the service provider is auto-discovered. Define limiters in `config/redis-sliding-window.php`, then:
@@ -272,20 +278,21 @@ window suits those better.
 flowchart LR
   app_ts["Node.js app"] --> ts["TypeScript package (src/)"]
   app_php["PHP app"] --> php["PHP package (php/src/)"]
-  ts -->|"ioredis: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT; db not 0 passed as ARGV[4]"| server[("Redis or Valkey")]
+  ts -->|"ioredis hit: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT, db not 0 passed as ARGV[4]; reset: DEL (db 0) or EVAL SELECT then DEL (db not 0)"| server[("Redis or Valkey")]
   app_laravel["Laravel app"] -->|"sliding-window:name middleware"| laravel["Laravel integration (php/src/Laravel/)"]
   laravel -->|"Limiters registry, config/redis-sliding-window.php"| php
   laravel -->|"degraded result: add() a marker, 1 per minute per limiter"| warn_store[("Laravel cache store (warning_store, default file)")]
   laravel -->|"degraded warning"| logger["Laravel logger"]
-  php -->|"Predis or phpredis: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT"| server
+  php -->|"Predis or phpredis hit: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT; reset: DEL"| server
   lua["lua/sliding-window.lua"] -.->|"same script text"| ts
   lua -.->|"same script text"| php
   vectors["tests/vectors/"] -.->|"same conformance cases"| ts
   vectors -.-> php
 ```
 
-Each call runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
+Each `hit()` runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
 database inside the script, failing before any bucket access if the server rejects it; then it reads the server's clock, drops entries older than the window, and either
-records the request or reports when to retry.
+records the request or reports when to retry. `reset()` does not run the script: it sends `DEL` for the bucket's
+key, or, with ioredis on a database other than 0, a small `EVAL` that selects that database and then deletes the key.
 
 License: MIT.
