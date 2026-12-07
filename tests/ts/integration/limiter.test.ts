@@ -10,10 +10,11 @@ import { connect, hex, host, port, sleep } from '../support/server.js';
 // integration files run one at a time (package.json test:integration, --no-file-parallelism).
 const MODES: FailMode[] = ['open', 'closed'];
 
-// The script with TIME replaced by ARGV[4] (seconds) and ARGV[5] (microseconds): a fixed clock for the
+// The script with TIME replaced by ARGV[5] (seconds) and ARGV[6] (microseconds)
+// (ARGV[4] is the database, here 0): a fixed clock for the
 // boundary tests. The assertion keeps the replacement honest if the script changes.
 const TIME_CALL = "redis.call('TIME')";
-const FIXED_CLOCK_SCRIPT = SCRIPT.replace(TIME_CALL, '{ARGV[4], ARGV[5]}');
+const FIXED_CLOCK_SCRIPT = SCRIPT.replace(TIME_CALL, '{ARGV[5], ARGV[6]}');
 
 let admin: Redis;
 const clients: Redis[] = [];
@@ -73,7 +74,7 @@ describe(`the limiter against ${host}:${port}`, () => {
     await admin.zadd(key, now - 1_000_000, 'exactly-window-old', now - 999_000, 'one-ms-younger');
     await admin.pexpire(key, 60000);
     const seconds = Math.floor(now / 1_000_000);
-    const reply = await runScript(FIXED_CLOCK_SCRIPT, key, 1, 1000, hex(16), seconds, 0);
+    const reply = await runScript(FIXED_CLOCK_SCRIPT, key, 1, 1000, hex(16), 0, seconds, 0);
     expect(reply).toEqual([0, 0, 1, 1]);
     expect(await admin.zrange(key, '0', '-1')).toEqual(['one-ms-younger']);
   });
@@ -83,7 +84,7 @@ describe(`the limiter against ${host}:${port}`, () => {
     // command's own clock could end before the entry's window does.
     const key = `rsw-itest:pexpireat-${hex(4)}:1:x`;
     const seconds = 1_800_000_000; // a fixed server time in the future, so the key is not already expired
-    const reply = await runScript(FIXED_CLOCK_SCRIPT, key, 1, 1, hex(16), seconds, 999_999);
+    const reply = await runScript(FIXED_CLOCK_SCRIPT, key, 1, 1, hex(16), 0, seconds, 999_999);
     expect(reply).toEqual([1, 0, 0, 1]);
     const scoreUs = seconds * 1_000_000 + 999_999;
     const expiresAtMs = Number(await admin.call('PEXPIRETIME', key));
@@ -307,14 +308,113 @@ describe(`the limiter against ${host}:${port}`, () => {
   });
 
   describe('databases', () => {
-    it('an ioredis client on another database never reaches the server', () => {
-      for (const db of [1, 99]) {
-        const c = client({ db, lazyConnect: true });
-        const call = vi.spyOn(c, 'call');
-        expect(() => limiter({ client: c })).toThrow(TypeError);
-        expect(call).not.toHaveBeenCalled();
-        expect(c.status).toBe('wait');
-      }
+    let db0: Redis;
+    let db2: Redis;
+    const rswKeys = async (c: Redis) => (await c.keys('rsw-itest:*')).sort();
+
+    beforeAll(() => {
+      db0 = client({ db: 0 });
+      db2 = client({ db: 2 });
+    });
+
+    it('a limiter on db 2 allows and denies there, writing nothing to db 0', async () => {
+      const before0 = await rswKeys(db0);
+      const name = `db2-${hex(4)}`;
+      const l = limiter({ client: client({ db: 2 }), name, limit: 2 });
+      await l.load();
+      expect((await l.hit('x')).allowed).toBe(true);
+      expect((await l.hit('x')).allowed).toBe(true);
+      expect(await l.hit('x')).toMatchObject({ allowed: false, degraded: false });
+      expect(await db2.zcard(keyOf(name, 60000, 'x'))).toBe(2);
+      expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+      expect(await rswKeys(db0)).toEqual(before0);
+    });
+
+    it('allows exactly 7 of 40 concurrent hits on db 2, leaving 7 members there and none in db 0', async () => {
+      const name = `db2-burst-${hex(4)}`;
+      const limiters = Array.from({ length: 8 }, () =>
+        limiter({ client: client({ db: 2 }), name, limit: 7 }),
+      );
+      await limiters[0]!.load();
+      const results = await Promise.all(
+        Array.from({ length: 40 }, (_, i) => limiters[i % limiters.length]!.hit('burst')),
+      );
+      expect(results.filter((r) => r.allowed)).toHaveLength(7);
+      expect(results.every((r) => !r.degraded)).toBe(true);
+      expect(await db2.zcard(keyOf(name, 60000, 'burst'))).toBe(7);
+      expect(await db0.exists(keyOf(name, 60000, 'burst'))).toBe(0);
+    });
+
+    it("the script's SELECT leaves the caller's connection on its own database", async () => {
+      const name = `db-iso-${hex(4)}`;
+      const shared = client({ db: 0 });
+      const onZero = limiter({ client: shared, name }); // sends no ARGV[4], like the PHP package
+      const run = (id: string, db: string) =>
+        shared.call('EVAL', SCRIPT, 1, keyOf(name, 60000, id), '3', '60000', hex(16), db);
+      await run('x', '2');
+      expect(await db2.zcard(keyOf(name, 60000, 'x'))).toBe(1);
+      await onZero.hit('y');
+      await expect(run('z', '9999')).rejects.toThrow(/ERR/);
+      await onZero.hit('z');
+      expect(await db0.exists(keyOf(name, 60000, 'y'), keyOf(name, 60000, 'z'))).toBe(2);
+      expect(await db2.exists(keyOf(name, 60000, 'y'), keyOf(name, 60000, 'z'))).toBe(0);
+      expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+    });
+
+    it('survives a reconnect: the db-2 limiter still counts in db 2 after the socket drops', async () => {
+      const name = `db2-reconnect-${hex(4)}`;
+      const c = client({ db: 2, retryStrategy: () => 10 });
+      const l = limiter({ client: c, name });
+      await l.hit('x');
+      await admin.call('CLIENT', 'KILL', 'ID', String(await c.call('CLIENT', 'ID')));
+      await sleep(100);
+      await l.hit('x');
+      expect(await db2.zcard(keyOf(name, 60000, 'x'))).toBe(2);
+      expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+    });
+
+    describe.each(MODES)('an index the server rejects (fail %s)', (failMode) => {
+      it('load() and hit() throw, cached or after SCRIPT FLUSH, and a db-0 bucket is untouched', async () => {
+        const name = `db-bad-${hex(4)}`;
+        const key = keyOf(name, 60000, 'x');
+        await db0.zadd(key, Date.now() * 1000 - 1_000_000_000, 'old', Date.now() * 1000, 'new');
+        await db0.pexpire(key, 600_000);
+        const members = await db0.zrange(key, '0', '-1', 'WITHSCORES');
+        const onError = vi.fn();
+        const l = limiter({ client: client({ db: 9999 }), name, failMode, onError });
+        await expect(l.load()).rejects.toThrow(/ERR/);
+        await limiter().load(); // cached
+        await expect(l.hit('x')).rejects.toThrow(/ERR/);
+        await admin.call('SCRIPT', 'FLUSH');
+        await expect(l.hit('x')).rejects.toThrow(/ERR/);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.zrange(key, '0', '-1', 'WITHSCORES')).toEqual(members);
+        const ttl = await db0.pttl(key);
+        expect(ttl).toBeGreaterThan(590_000);
+        expect(ttl).toBeLessThanOrEqual(600_000);
+      });
+    });
+
+    describe('a user denied SELECT', () => {
+      const user = `rsw-itest-nosel-${hex(4)}`;
+
+      beforeAll(async () => {
+        await admin.call('ACL', 'SETUSER', user, 'on', '>pw', '~*', '+@all', '-select');
+      });
+
+      afterAll(async () => {
+        await admin.call('ACL', 'DELUSER', user);
+      });
+
+      it.each(MODES)('hit() throws and records nothing in db 0 (fail %s)', async (failMode) => {
+        const name = `db-acl-${hex(4)}`;
+        const onError = vi.fn();
+        const c = client({ username: user, password: 'pw', db: 2 });
+        const l = limiter({ client: c, name, failMode, onError });
+        await expect(l.hit('x')).rejects.toThrow(/NOPERM|permission/i);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+      });
     });
   });
 });

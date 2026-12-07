@@ -47,7 +47,7 @@ PHP (8.3+, 64-bit, Predis 3.7+ or phpredis 6.3+), with a VCS repository in `comp
 import { Redis } from 'ioredis';
 import { SlidingWindowLimiter, retryAfterSeconds } from 'redis-sliding-window';
 
-// One long-lived client for the whole process (database 0, no keyPrefix).
+// One long-lived client for the whole process (any database, no keyPrefix).
 const redis = new Redis({ host: '127.0.0.1', port: 6379, commandTimeout: 1000 });
 
 export const loginLimiter = new SlidingWindowLimiter({
@@ -230,7 +230,9 @@ window suits those better.
 ## Limits
 
 - One node: a standalone server or a primary, Redis 7.2+ or Valkey 7.2+. No Cluster clients in v1.
-- ioredis: database 0 and no `keyPrefix`. Predis and phpredis: no client-level key prefix.
+- ioredis: no `keyPrefix`; any `db` (v1.1.0+). For a `db` other than 0 the script selects that database itself on
+  every call, so a failed connection `SELECT` never counts in database 0; an index the server rejects throws from
+  `load()` and `hit()`. Predis and phpredis: no client-level key prefix.
 - One hit per call (no weighted hits) and no read-only check.
 - Durability is the server's own: a restart without persistence forgets the windows.
 
@@ -240,7 +242,7 @@ window suits those better.
 flowchart LR
   app_ts["Node.js app"] --> ts["TypeScript package (src/)"]
   app_php["PHP app"] --> php["PHP package (php/src/)"]
-  ts -->|"ioredis: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT"| server[("Redis or Valkey")]
+  ts -->|"ioredis: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT; db not 0 passed as ARGV[4]"| server[("Redis or Valkey")]
   app_laravel["Laravel app"] -->|"sliding-window:name middleware"| laravel["Laravel integration (php/src/Laravel/)"]
   laravel -->|"Limiters registry, config/redis-sliding-window.php"| php
   laravel -->|"degraded result: add() a marker, 1 per minute per limiter"| warn_store[("Laravel cache store (warning_store, default file)")]
@@ -252,7 +254,8 @@ flowchart LR
   vectors -.-> php
 ```
 
-Each call runs the script once: it reads the server's clock, drops entries older than the window, and either
+Each call runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
+database inside the script, failing before any bucket access if the server rejects it; then it reads the server's clock, drops entries older than the window, and either
 records the request or reports when to retry.
 
 License: MIT.

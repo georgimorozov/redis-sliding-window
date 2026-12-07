@@ -28,7 +28,10 @@ export interface ErrorContext {
 export type OnError = (report: UnavailableReport, context: ErrorContext) => void | Promise<void>;
 
 export interface LimiterOptions {
-  /** A long-lived ioredis `Redis` client (not a `Cluster`), database 0, no `keyPrefix`. */
+  /**
+   * A long-lived ioredis `Redis` client (not a `Cluster`), no `keyPrefix`. Its `db` (any database index the
+   * server accepts) is read once, here: the script selects it itself (docs/design.md, "Databases").
+   */
   readonly client: Redis;
   /** Non-empty, no `:`, not all digits. */
   readonly name: string;
@@ -63,6 +66,7 @@ const MAX_WINDOW_MS = 31_536_000_000;
 const NAME_PATTERN = /^[^:]*[^:0-9][^:]*$/;
 const PREFIX_PATTERN = /^([^:]*[^:0-9][^:]*:)*$/;
 const WARNING_CODE = 'RSW_ON_ERROR_FAILED';
+const SELECT_PROBE = "redis.call('SELECT', ARGV[1]) return 1";
 
 type ScriptReply = readonly [
   allowed: number,
@@ -75,7 +79,8 @@ function isIntIn(value: unknown, min: number, max: number): value is number {
   return Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
 }
 
-function checkClient(client: unknown): asserts client is Redis {
+/** Validates the client and returns its database index: 0 when `db` is unset. */
+function checkClient(client: unknown): number {
   const candidate = client as {
     isCluster?: unknown;
     call?: unknown;
@@ -94,12 +99,15 @@ function checkClient(client: unknown): asserts client is Redis {
     );
   }
   const { db, keyPrefix } = candidate.options;
-  if (db !== undefined && db !== 0) {
-    throw new TypeError('redis-sliding-window: the ioredis client must use database 0');
+  if (db !== undefined && !isIntIn(db, 0, Number.MAX_SAFE_INTEGER)) {
+    throw new TypeError(
+      'redis-sliding-window: the ioredis client db must be an integer from 0 to 2^53 - 1',
+    );
   }
   if (keyPrefix !== undefined && keyPrefix !== '') {
     throw new TypeError('redis-sliding-window: the ioredis client must not set keyPrefix');
   }
+  return db ?? 0;
 }
 
 /** Seconds for a 429's Retry-After: ceil(retryAfterMs / 1000), at least 1 when denied, 0 when allowed. */
@@ -117,13 +125,15 @@ export class SlidingWindowLimiter {
   readonly #onError: OnError | undefined;
   readonly #prefix: string;
   readonly #acceptStrings: boolean;
+  /** Extra script argument: the database index, or none for database 0 (the connection's database). */
+  readonly #dbArgs: readonly string[];
 
   constructor(options: LimiterOptions) {
     if (typeof options !== 'object' || options === null) {
       throw new TypeError('redis-sliding-window: options must be an object');
     }
     const { client, name, limit, windowMs, failMode, onError, prefix = 'rsw:' } = options;
-    checkClient(client);
+    const db = checkClient(client);
     if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
       throw new TypeError(
         'redis-sliding-window: name must be non-empty, without ":", and not all digits',
@@ -148,7 +158,8 @@ export class SlidingWindowLimiter {
         'redis-sliding-window: prefix must be empty or segments ending in ":", none empty or all digits',
       );
     }
-    this.#client = client;
+    this.#client = client as Redis;
+    this.#dbArgs = db === 0 ? [] : [String(db)];
     this.#name = name;
     this.#limit = limit;
     this.#windowMs = windowMs;
@@ -156,14 +167,21 @@ export class SlidingWindowLimiter {
     this.#onError = onError;
     this.#prefix = prefix;
     // ioredis returns integer replies as strings when the client sets stringNumbers.
-    this.#acceptStrings = (client.options as { stringNumbers?: unknown }).stringNumbers === true;
+    this.#acceptStrings =
+      ((client as Redis).options as { stringNumbers?: unknown }).stringNumbers === true;
   }
 
-  /** Sends SCRIPT LOAD; call it once at startup. Every error throws: the failure policy does not apply. */
+  /**
+   * Sends SCRIPT LOAD and, for a database other than 0, proves the server accepts selecting it. Call it once
+   * at startup. Every error throws: the failure policy does not apply.
+   */
   async load(): Promise<void> {
     const sha = await this.#client.call('SCRIPT', 'LOAD', SCRIPT);
     if (sha !== SCRIPT_SHA) {
       throw new Error('redis-sliding-window: SCRIPT LOAD returned an unexpected SHA');
+    }
+    if (this.#dbArgs.length > 0) {
+      await this.#client.call('EVAL', SELECT_PROBE, 0, ...this.#dbArgs);
     }
   }
 
@@ -174,7 +192,7 @@ export class SlidingWindowLimiter {
     }
     const key = `${this.#prefix}${this.#name}:${this.#windowMs}:${identifier}`;
     const nonce = randomBytes(16).toString('hex');
-    const args = [1, key, String(this.#limit), String(this.#windowMs), nonce];
+    const args = [1, key, String(this.#limit), String(this.#windowMs), nonce, ...this.#dbArgs];
     let reply: unknown;
     try {
       reply = await this.#client.call('EVALSHA', SCRIPT_SHA, ...args);
