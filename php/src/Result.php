@@ -14,6 +14,7 @@ final readonly class Result
      * @param int $resetAfterMs Milliseconds until the bucket holds no entries.
      * @param \DateTimeImmutable $resetAt The caller's clock plus resetAfterMs.
      * @param bool $degraded True when the server gave no usable answer and the failure policy produced this result.
+     * @param null|string $token Set only when allowed and not degraded: the entry this hit recorded, for cancel().
      */
     public function __construct(
         public bool $allowed,
@@ -22,6 +23,7 @@ final readonly class Result
         public int $resetAfterMs,
         public \DateTimeImmutable $resetAt,
         public bool $degraded,
+        public ?string $token = null,
     ) {}
 
     /** Seconds for a 429's Retry-After: ceil(retryAfterMs / 1000), at least 1 when denied, 0 when allowed. */

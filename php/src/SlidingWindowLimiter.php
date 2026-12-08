@@ -16,6 +16,7 @@ final class SlidingWindowLimiter
     public const MAX_WINDOW_MS = 31_536_000_000;
     private const NAME_PATTERN = '/^[^:]*[^:0-9][^:]*$/D';
     private const PREFIX_PATTERN = '/^([^:]*[^:0-9][^:]*:)*$/D';
+    private const TOKEN_PATTERN = '/^[0-9a-f]{32}$/D';
 
     private readonly Adapter $adapter;
 
@@ -71,7 +72,8 @@ final class SlidingWindowLimiter
     public function hit(#[\SensitiveParameter] string $identifier): Result
     {
         $key = $this->key($identifier);
-        $args = ['1', $key, (string) $this->limit, (string) $this->windowMs, bin2hex(random_bytes(16))];
+        $nonce = bin2hex(random_bytes(16));
+        $args = ['1', $key, (string) $this->limit, (string) $this->windowMs, $nonce];
         try {
             $reply = $this->adapter->call(['EVALSHA', Script::sha(), ...$args]);
         } catch (\Throwable $error) {
@@ -102,6 +104,7 @@ final class SlidingWindowLimiter
             $resetAfterMs,
             self::after($resetAfterMs),
             false,
+            $allowed === 1 ? $nonce : null,
         );
     }
 
@@ -116,6 +119,26 @@ final class SlidingWindowLimiter
         if ($reply !== 0 && $reply !== 1) {
             throw new \UnexpectedValueException('redis-sliding-window: unexpected reply to the bucket deletion');
         }
+    }
+
+    /**
+     * Removes the one entry an allowed hit() recorded, by its $token, from the bucket for $identifier (this
+     * limiter's prefix, name and window). True when this call removed it, false when it was not there (already
+     * cancelled, aged out and pruned, reset, or expired). Every error throws, in both failure modes, and
+     * onError never runs (docs/design.md, "Cancelling a hit"). A timeout leaves the outcome unknown.
+     */
+    public function cancel(#[\SensitiveParameter] string $identifier, string $token): bool
+    {
+        $key = $this->key($identifier);
+        if (preg_match(self::TOKEN_PATTERN, $token) !== 1) {
+            throw new \InvalidArgumentException('redis-sliding-window: token must be a token returned by hit()');
+        }
+        $reply = $this->adapter->call(['ZREM', $key, $token]);
+        if ($reply !== 0 && $reply !== 1) {
+            throw new \UnexpectedValueException('redis-sliding-window: unexpected reply to the entry removal');
+        }
+
+        return $reply === 1;
     }
 
     private function key(#[\SensitiveParameter] string $identifier): string

@@ -3,7 +3,8 @@
 declare(strict_types=1);
 
 // Smoke: a PHP app behind the built-in web server answers 200, 200, then 429 with a Retry-After of 59 to 60
-// seconds, and 200 again after POST /signed-in resets the bucket, with Predis and with phpredis.
+// seconds, and 200 again after POST /signed-in resets the bucket; GET /failing cancels its hit, so the next request
+// is still allowed with 0 remaining. With Predis and with phpredis.
 
 require __DIR__ . '/clients.php';
 
@@ -43,7 +44,12 @@ foreach (['predis', 'phpredis'] as $kind) {
         check(preg_match('#^HTTP/\S+ 204#', $http_response_header[0]) === 1, "{$kind}: reset answered {$http_response_header[0]}");
         $body = file_get_contents("http://127.0.0.1:{$port}/", false, stream_context_create(['http' => ['ignore_errors' => true, 'timeout' => 5]]));
         check($body !== false && preg_match('#^HTTP/\S+ 200#', $http_response_header[0]) === 1, "{$kind}: after reset {$http_response_header[0]}");
-        echo "http-429 ({$kind}): statuses " . implode(', ', $statuses) . "; Retry-After {$retryAfter}; after reset 200\n";
+        $plain = stream_context_create(['http' => ['ignore_errors' => true, 'timeout' => 5]]);
+        check(file_get_contents("http://127.0.0.1:{$port}/failing", false, $plain) !== false, "{$kind}: failing request failed");
+        check(preg_match('#^HTTP/\S+ 503#', $http_response_header[0]) === 1 && in_array('X-Cancelled: true', $http_response_header, true), "{$kind}: failing answered " . implode(' | ', $http_response_header));
+        file_get_contents("http://127.0.0.1:{$port}/", false, $plain);
+        check(preg_match('#^HTTP/\S+ 200#', $http_response_header[0]) === 1 && in_array('RateLimit-Remaining: 0', $http_response_header, true), "{$kind}: after cancel " . implode(' | ', $http_response_header));
+        echo "http-429 ({$kind}): statuses " . implode(', ', $statuses) . "; Retry-After {$retryAfter}; after reset 200; after cancel 200\n";
     } finally {
         proc_terminate($server);
         fclose($pipes[2]);

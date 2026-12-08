@@ -18,6 +18,7 @@ describe('public types', () => {
       readonly resetAfterMs: number;
       readonly resetAt: Date;
       readonly degraded: boolean;
+      readonly token?: string;
     }>();
   });
 });

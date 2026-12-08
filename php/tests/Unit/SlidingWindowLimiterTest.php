@@ -407,6 +407,116 @@ final class SlidingWindowLimiterTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('kinds')]
+    public function hit_returns_the_nonce_sent_as_token_only_when_allowed(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, [['reply', [1, 2, 0, 60000]], ['reply', [0, 0, 1000, 2000]]]);
+        $allowed = $limiter->hit('x');
+        $denied = $limiter->hit('x');
+        self::assertMatchesRegularExpression(self::NONCE, (string) $allowed->token);
+        self::assertSame($sent()[0][6], $allowed->token);
+        self::assertNull($denied->token);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function the_token_after_a_noscript_fallback_is_the_nonce_both_calls_sent(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, [['error', 'NOSCRIPT No matching script.'], ['reply', [1, 2, 0, 60000]]]);
+        $result = $limiter->hit('x');
+        [$evalsha, $eval] = $sent();
+        self::assertSame($evalsha[6], $eval[6]);
+        self::assertSame($eval[6], $result->token);
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function a_degraded_result_has_no_token(string $kind, FailMode $mode): void
+    {
+        [$limiter] = $this->limiter($kind, [['error', 'LOADING loading']], $mode);
+        $result = $limiter->hit('x');
+        self::assertTrue($result->degraded);
+        self::assertNull($result->token);
+    }
+
+    #[Test]
+    public function result_token_is_a_trailing_parameter_defaulting_to_null(): void
+    {
+        $result = new Result(true, 1, 0, 1000, new \DateTimeImmutable(), false);
+        self::assertNull($result->token);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function cancel_sends_zrem_of_the_key_hit_builds_and_maps_the_reply(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, [['reply', [1, 2, 0, 60000]], ['reply', 1], ['reply', 0]]);
+        $token = (string) $limiter->hit('2001:db8::1')->token;
+        self::assertTrue($limiter->cancel('2001:db8::1', $token));
+        self::assertFalse($limiter->cancel('2001:db8::1', $token));
+        [$hit, $zrem, $again] = $sent();
+        self::assertSame(['ZREM', $hit[3], $token], $zrem);
+        self::assertSame($zrem, $again);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function cancel_rejects_an_empty_identifier_or_a_malformed_token_without_sending_anything(string $kind): void
+    {
+        [$limiter, $sent] = $this->limiter($kind, []);
+        $cases = [['', str_repeat('a', 32), 'identifier']];
+        foreach (['', str_repeat('A', 32), str_repeat('a', 31), str_repeat('a', 33), str_repeat('a', 32) . "\n", '*'] as $token) {
+            $cases[] = ['x', $token, 'token'];
+        }
+        foreach ($cases as [$identifier, $token, $word]) {
+            try {
+                $limiter->cancel($identifier, $token);
+                self::fail('no exception');
+            } catch (\InvalidArgumentException $error) {
+                self::assertStringContainsString($word, $error->getMessage());
+            }
+        }
+        self::assertSame([], $sent());
+    }
+
+    #[Test]
+    #[DataProvider('badDeleteReplies')]
+    public function cancel_throws_on_any_reply_but_0_or_1(string $kind, mixed $reply): void
+    {
+        [$limiter] = $this->limiter($kind, [['reply', $reply]]);
+        $this->expectException(\UnexpectedValueException::class);
+        $this->expectExceptionMessage('unexpected reply to the entry removal');
+        $limiter->cancel('x', str_repeat('a', 32));
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function cancel_throws_every_client_error_once_without_the_callback(string $kind, FailMode $mode): void
+    {
+        $class = $kind === 'predis' ? \Predis\Response\ServerException::class : \RedisException::class;
+        foreach (['LOADING loading', 'BUSY busy', 'READONLY replica', 'NOPERM no', 'WRONGTYPE wrong kind'] as $reply) {
+            [$limiter, $sent] = $this->limiter($kind, [['error', $reply]], $mode);
+            try {
+                $limiter->cancel('x', str_repeat('a', 32));
+                self::fail('no exception');
+            } catch (\Throwable $error) {
+                self::assertInstanceOf($class, $error);
+                self::assertSame($reply, $error->getMessage());
+            }
+            self::assertCount(1, $sent());
+        }
+        self::assertSame([], $this->reports);
+    }
+
+    #[Test]
+    public function cancel_marks_the_identifier_sensitive(): void
+    {
+        $parameter = (new \ReflectionMethod(SlidingWindowLimiter::class, 'cancel'))->getParameters()[0];
+        self::assertSame('identifier', $parameter->getName());
+        self::assertCount(1, $parameter->getAttributes(\SensitiveParameter::class));
+    }
+
+    #[Test]
     public function reset_and_its_key_helper_mark_the_identifier_sensitive(): void
     {
         foreach (['reset', 'key'] as $method) {

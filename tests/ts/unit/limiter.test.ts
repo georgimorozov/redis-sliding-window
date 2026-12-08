@@ -610,6 +610,151 @@ describe('reset()', () => {
   });
 });
 
+describe('hit() token', () => {
+  it('is the nonce sent, only on allowed results', async () => {
+    const { limiter: l, call } = limiter({}, async () => [1, 2, 0, 60000]);
+    const result = await l.hit('x');
+    expect(result.token).toMatch(/^[0-9a-f]{32}$/);
+    expect(result.token).toBe(call.mock.calls[0]![6]);
+    const denied = await limiter({}, async () => [0, 0, 1000, 2000]).limiter.hit('x');
+    expect(denied).not.toHaveProperty('token');
+  });
+
+  it('is the nonce of the EVAL fallback after NOSCRIPT', async () => {
+    let first = true;
+    const { limiter: l, call } = limiter({}, async () => {
+      if (first) {
+        first = false;
+        throw replyError('NOSCRIPT No matching script.');
+      }
+      return [1, 2, 0, 60000];
+    });
+    const result = await l.hit('x');
+    expect(call.mock.calls[1]![0]).toBe('EVAL');
+    expect(result.token).toBe(call.mock.calls[1]![6]);
+    expect(call.mock.calls[0]![6]).toBe(call.mock.calls[1]![6]);
+  });
+
+  it.each(['open', 'closed'] as const)(
+    'is absent on a degraded result (fail %s)',
+    async (failMode) => {
+      const result = await limiter({ failMode }, async () => {
+        throw ERRORS.timeout!();
+      }).limiter.hit('x');
+      expect(result.degraded).toBe(true);
+      expect(result).not.toHaveProperty('token');
+    },
+  );
+});
+
+describe('cancel()', () => {
+  const TOKEN = 'a'.repeat(32);
+
+  it('sends ZREM of the key hit() builds and the token, for db 0 or an unset db', async () => {
+    const { limiter: l, call } = limiter({}, async (command) =>
+      command === 'ZREM' ? 1 : [1, 2, 0, 60000],
+    );
+    const { token } = await l.hit('2001:db8::1');
+    await expect(l.cancel('2001:db8::1', token!)).resolves.toBe(true);
+    expect(call.mock.calls[1]).toEqual(['ZREM', 'rsw:login:60000:2001:db8::1', token]);
+    const zero = fakeClient(async () => 0, { db: 0 });
+    await expect(limiter({ client: zero.client }).limiter.cancel('x', TOKEN)).resolves.toBe(false);
+    expect(zero.call).toHaveBeenCalledWith('ZREM', 'rsw:login:60000:x', TOKEN);
+  });
+
+  it('for a database other than 0, EVALs SELECT then ZREM with the index read at construction', async () => {
+    const fake = fakeClient(async () => 1, { db: 2 });
+    const { limiter: l } = limiter({ client: fake.client, prefix: 'a:' });
+    (fake.client.options as { db?: number }).db = 5;
+    await expect(l.cancel('x', TOKEN)).resolves.toBe(true);
+    expect(fake.call).toHaveBeenCalledTimes(1);
+    const [command, script, ...rest] = fake.call.mock.calls[0]!;
+    expect(command).toBe('EVAL');
+    expect(script).toBe(
+      "redis.call('SELECT', ARGV[2]) return redis.call('ZREM', KEYS[1], ARGV[1])",
+    );
+    expect(rest).toEqual([1, 'a:login:60000:x', TOKEN, '2']);
+  });
+
+  it.each([[''], [5], [undefined]])(
+    'rejects identifier %j without sending anything',
+    async (id) => {
+      const { limiter: l, call } = limiter();
+      await expect(l.cancel(id as string, TOKEN)).rejects.toThrow('identifier');
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [''],
+    ['A'.repeat(32)],
+    ['a'.repeat(31)],
+    ['a'.repeat(33)],
+    [`${'a'.repeat(32)}\n`],
+    ['*'],
+    [5],
+    [undefined],
+  ])('rejects token %j with a TypeError without sending anything', async (token) => {
+    const { limiter: l, call } = limiter();
+    await expect(l.cancel('x', token as string)).rejects.toThrow(TypeError);
+    await expect(l.cancel('x', token as string)).rejects.toThrow('token');
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('maps 1 to true and 0 to false; "0" and "1" only from a stringNumbers client', async () => {
+    expect(await limiter({}, async () => 1).limiter.cancel('x', TOKEN)).toBe(true);
+    expect(await limiter({}, async () => 0).limiter.cancel('x', TOKEN)).toBe(false);
+    for (const reply of ['0', '1', 2, -1, null, false, 'OK', 'QUEUED', [1], undefined]) {
+      await expect(limiter({}, async () => reply).limiter.cancel('x', TOKEN)).rejects.toThrow(
+        'unexpected reply to the entry removal',
+      );
+    }
+    for (const [reply, expected] of [
+      ['0', false],
+      ['1', true],
+    ] as const) {
+      const fake = fakeClient(async () => reply, { stringNumbers: true });
+      expect(await limiter({ client: fake.client }).limiter.cancel('x', TOKEN)).toBe(expected);
+    }
+    const fake = fakeClient(async () => '2', { stringNumbers: true });
+    await expect(limiter({ client: fake.client }).limiter.cancel('x', TOKEN)).rejects.toThrow(
+      'unexpected reply',
+    );
+  });
+
+  describe.each(['open', 'closed'] as const)('fail %s', (failMode) => {
+    it.each([...Object.keys(ERRORS).map((k) => [k, ERRORS[k]!] as const), ...THROWING])(
+      'throws %s once, without the callback or a retry',
+      async (_name, make) => {
+        const error = make();
+        const onError = vi.fn();
+        const { limiter: l, call } = limiter({ failMode, onError }, async () => {
+          throw error;
+        });
+        await expect(l.cancel('x', TOKEN)).rejects.toBe(error);
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(onError).not.toHaveBeenCalled();
+      },
+    );
+
+    it('throws a SELECT rejection on a nonzero db without falling back to ZREM', async () => {
+      const rejected = replyError('ERR DB index is out of range');
+      const fake = fakeClient(
+        async () => {
+          throw rejected;
+        },
+        { db: 9999 },
+      );
+      const onError = vi.fn();
+      const { limiter: l } = limiter({ client: fake.client, failMode, onError });
+      await expect(l.cancel('x', TOKEN)).rejects.toBe(rejected);
+      expect(fake.call).toHaveBeenCalledTimes(1);
+      expect(fake.call.mock.calls[0]![0]).toBe('EVAL');
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe('load()', () => {
   it('sends SCRIPT LOAD with the file bytes', async () => {
     const { limiter: l, call } = limiter({}, async () => SCRIPT_SHA);
