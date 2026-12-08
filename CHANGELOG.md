@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `cancel(identifier, token)` in both packages (TypeScript `Promise<boolean>`, PHP `bool`): an allowed, non-degraded `hit()` result now carries `token` (TypeScript `token?: string`, PHP `Result::$token`, a trailing nullable constructor parameter), and `cancel()` removes exactly that entry with `ZREM` (TypeScript on a nonzero ioredis `db`: an `EVAL` that runs `SELECT` then `ZREM`). `true` means this call removed the entry. Every error throws in both failure modes and `onError` never runs; a stale token after a reset or expiry removes nothing (README, "Cancelling a hit").
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

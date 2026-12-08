@@ -72,7 +72,8 @@ if (!result.allowed) {
 }
 ```
 
-`hit()` returns `{ allowed, remaining, retryAfterMs, resetAfterMs, resetAt, degraded }`. `retryAfterSeconds()`
+`hit()` returns `{ allowed, remaining, retryAfterMs, resetAfterMs, resetAt, degraded }`, plus `token` when allowed
+and not degraded (see "Cancelling a hit"). `retryAfterSeconds()`
 rounds `retryAfterMs` up to whole seconds (at least 1 when denied, 0 when allowed).
 
 `await loginLimiter.reset(clientIp)` deletes that identifier's bucket (for example after a successful sign-in),
@@ -240,6 +241,42 @@ error.
 It resets the limiter's current history; it is not an erasure of the identifier from other limiters, old windows
 or backups.
 
+### Cancelling a hit
+
+An allowed, non-degraded result carries `token` (PHP `?string $token`, null otherwise): the entry that hit recorded.
+`cancel(identifier, token)` (TypeScript `Promise<boolean>`, PHP `cancel(string $identifier, string $token): bool`)
+sends `ZREM` for exactly that entry in the same bucket `hit()` uses, after the same identifier validation; a token
+that is not 32 lowercase hex characters throws `TypeError`/`InvalidArgumentException` without sending anything. Use
+it to give a slot back when the work the hit guarded did not happen (for example the request failed upstream).
+
+```ts
+const result = await limiter.hit(userId);
+if (result.allowed && result.token) {
+  try {
+    await doWork();
+  } catch (error) {
+    await limiter.cancel(userId, result.token).catch(reportCancelFailure); // never fail the request over this
+    throw error;
+  }
+}
+```
+
+- **`true` means this call physically removed the entry; `false` means it was not there** (already cancelled, aged
+  out and pruned, reset, or the key expired). `true` does not promise capacity came back: an entry already older
+  than the window still counts as removed until a later hit prunes it, and a bucket holding more entries than the
+  limit (after a lowered limit) can stay full after one cancellation.
+- **Tokens are random and single-use.** A stale token from before a `reset()` or an expiry never matches a newer
+  admission, so it removes nothing and returns `false`. Denied and degraded results carry no token; a degraded
+  hit may still have recorded an entry that cannot be cancelled.
+- **Every error throws, in both modes**, like `reset()`, and `onError` never runs. Catch it yourself: a cancel used
+  as request cleanup must not turn a request that succeeded into an error during a cache blip.
+- **A timeout or lost reply is ambiguous**: the server may have removed the entry. A retry then returns `false`,
+  so `false` after a failed attempt does not tell whether the earlier attempt succeeded.
+- Removing an entry never changes the key's expiry: the key may live until its old expiry even after its newest
+  entry is cancelled. Removing the last entry deletes the key.
+- Permissions: `ZREM` on the key; an ioredis limiter on a `db` other than 0 sends `EVAL` with a script that runs
+  `SELECT` then `ZREM`, so it needs `EVAL` and `SELECT` too. A rejected `SELECT` removes nothing.
+
 ## Connections
 
 The library never opens connections; you pass a client. Use one long-lived client per process (ioredis), or
@@ -268,7 +305,7 @@ window suits those better.
 - One node: a standalone server or a primary, Redis 7.2+ or Valkey 7.2+. No Cluster clients in v1.
 - ioredis: no `keyPrefix`; any `db` (v1.1.0+). For a `db` other than 0 the script selects that database itself on
   every call, so a failed connection `SELECT` never counts in database 0; an index the server rejects throws from
-  `load()`, `hit()` and `reset()`. Predis and phpredis: no client-level key prefix.
+  `load()`, `hit()`, `reset()` and `cancel()`. Predis and phpredis: no client-level key prefix.
 - One hit per call (no weighted hits) and no read-only check.
 - Durability is the server's own: a restart without persistence forgets the windows.
 
@@ -278,12 +315,12 @@ window suits those better.
 flowchart LR
   app_ts["Node.js app"] --> ts["TypeScript package (src/)"]
   app_php["PHP app"] --> php["PHP package (php/src/)"]
-  ts -->|"ioredis hit: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT, db not 0 passed as ARGV[4]; reset: DEL (db 0) or EVAL SELECT then DEL (db not 0)"| server[("Redis or Valkey")]
+  ts -->|"ioredis hit: SCRIPT LOAD at startup (db not 0: EVAL a SELECT probe), EVALSHA, EVAL on NOSCRIPT, db not 0 passed as ARGV[4]; reset: DEL (db 0) or EVAL SELECT then DEL (db not 0); cancel: ZREM (db 0) or EVAL SELECT then ZREM (db not 0)"| server[("Redis or Valkey")]
   app_laravel["Laravel app"] -->|"sliding-window:name middleware"| laravel["Laravel integration (php/src/Laravel/)"]
   laravel -->|"Limiters registry, config/redis-sliding-window.php"| php
   laravel -->|"degraded result: add() a marker, 1 per minute per limiter"| warn_store[("Laravel cache store (warning_store, default file)")]
   laravel -->|"degraded warning"| logger["Laravel logger"]
-  php -->|"Predis or phpredis hit: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT; reset: DEL"| server
+  php -->|"Predis or phpredis hit: SCRIPT LOAD at startup, EVALSHA, EVAL on NOSCRIPT; reset: DEL; cancel: ZREM"| server
   lua["lua/sliding-window.lua"] -.->|"same script text"| ts
   lua -.->|"same script text"| php
   vectors["tests/vectors/"] -.->|"same conformance cases"| ts
@@ -293,6 +330,7 @@ flowchart LR
 Each `hit()` runs the script once: when given a database index (ioredis `db` other than 0) it first selects that
 database inside the script, failing before any bucket access if the server rejects it; then it reads the server's clock, drops entries older than the window, and either
 records the request or reports when to retry. `reset()` does not run the script: it sends `DEL` for the bucket's
-key, or, with ioredis on a database other than 0, a small `EVAL` that selects that database and then deletes the key.
+key, or, with ioredis on a database other than 0, a small `EVAL` that selects that database and then deletes the key. `cancel()` works the same way with `ZREM` of
+one entry.
 
 License: MIT.

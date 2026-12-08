@@ -57,7 +57,8 @@ Guarantees (the tests pin each):
 - Distinct (prefix, name, window) configurations never share a bucket.
 - A call resent with the same nonce counts once while its entry remains; once the entry has aged out, or the key is
   gone, a resend is a new request.
-- Every key expires `windowMs` after its newest entry. The error callback never receives the identifier.
+- Every key expires `windowMs` after the newest entry `hit()` added (a `cancel()` of that entry leaves the expiry
+  unchanged, so the key can outlive its remaining entries until then). The error callback never receives the identifier.
 
 They assume the server's atomic script execution and that bucket state survives on the server. Eviction,
 `FLUSHDB`/`FLUSHALL`, a restart without persistence or a failover that loses writes drop entries: capacity returns,
@@ -137,6 +138,9 @@ The script cache is volatile (restart, failover, `SCRIPT FLUSH`).
   `EVAL "redis.call('SELECT', ARGV[1]) return redis.call('DEL', KEYS[1])" 1 <key> <db>` instead (the database read
   at construction), so a rejected or denied `SELECT` raises before the deletion and never falls back to a plain
   `DEL` on the connection's database. See "Resetting a bucket".
+- `cancel()` does not use the script: it sends `ZREM <key> <token>`. TypeScript, for an ioredis `db` other than 0,
+  sends `EVAL "redis.call('SELECT', ARGV[2]) return redis.call('ZREM', KEYS[1], ARGV[1])" 1 <key> <token> <db>`
+  instead, with the same guarantee. See "Cancelling a hit".
 
 ## Public API
 
@@ -148,6 +152,34 @@ recorded). `retryAfterSeconds(result)` (PHP: `$result->retryAfterSeconds()`) is 
 least 1 when denied and 0 when allowed, for a 429's `Retry-After`.
 
 `reset(identifier)` returns nothing (TypeScript `Promise<void>`, PHP `void`), not whether a key existed.
+
+An allowed, non-degraded result also carries `token` (TypeScript `token?: string`, PHP `?string $token`, the last
+constructor parameter, default null): the nonce that hit sent as its member. Denied and degraded results have none.
+`cancel(identifier, token)` returns a boolean.
+
+### Cancelling a hit
+
+`cancel(identifier, token)` removes the one member `token` names from the key `hit(identifier)` uses (same key
+code, same identifier validation, PHP identifier `#[\SensitiveParameter]`). The token must match `^[0-9a-f]{32}$`
+(the format `hit()` generates), else `TypeError`/`InvalidArgumentException` before anything is sent. It is opaque to
+callers.
+
+- Result: `true` when this `ZREM` removed the member, `false` when it was absent. That is all it says: an aged-out
+  member that no hit has pruned yet is still removed (`true`) without restoring capacity, and an overfull bucket
+  (lowered limit) can remain denied after one removal.
+- Safety: tokens are 128-bit random, so a stale token after reset-then-readmit or expiry-then-readmit matches no
+  newer member and removes nothing. A degraded hit may have recorded a member without returning a token.
+- TTL: unchanged. Removing a member never extends the key; removing the last member deletes it (Redis removes empty
+  sorted sets). Cancelling the newest member leaves the old expiry, which is safe (no recalculation).
+- Failure policy: none, exactly as for `reset()` (same adapters: Predis error values, the connect-only retry,
+  phpredis recorded errors and the deferred `OPT_PREFIX` check; TypeScript `stringNumbers`). `onError` never runs.
+- Reply validation: only `0` or `1` (TypeScript also `"0"`/`"1"` from a `stringNumbers` client); anything else throws
+  `unexpected reply to the entry removal`.
+- Indeterminate outcomes: a timeout or lost reply leaves it unknown whether the member was removed. A retry then
+  returns `false`, which cannot tell whether the earlier attempt succeeded. Retrying is harmless (the token removes
+  at most its own member).
+- Callers own the error handling (PIT-1): when cancel is request cleanup, catch its error so a cache outage does not
+  turn a request that succeeded into a failure.
 
 ### Resetting a bucket
 

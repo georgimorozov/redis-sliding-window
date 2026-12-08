@@ -167,6 +167,106 @@ final class LimiterTest extends TestCase
 
     #[Test]
     #[DataProvider('kinds')]
+    public function cancel_frees_the_slot_and_a_second_cancel_returns_false(string $kind): void
+    {
+        $name = 'cancel-' . Server::hex(4);
+        $limiter = $this->limiter(Server::client($kind), name: $name, limit: 2);
+        $first = $limiter->hit('x');
+        $limiter->hit('x');
+        self::assertFalse($limiter->hit('x')->allowed);
+        self::assertTrue($limiter->cancel('x', (string) $first->token));
+        self::assertFalse($limiter->cancel('x', (string) $first->token));
+        $next = $limiter->hit('x');
+        self::assertTrue($next->allowed);
+        self::assertSame(0, $next->remaining);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function cancel_removes_only_that_entry_in_that_bucket(string $kind): void
+    {
+        $name = 'cancel-scope-' . Server::hex(4);
+        $client = Server::client($kind);
+        $limiter = $this->limiter($client, name: $name, limit: 5);
+        $tokens = [];
+        for ($i = 0; $i < 3; $i++) {
+            $tokens[] = (string) $limiter->hit('x')->token;
+        }
+        $limiter->cancel('x', $tokens[1]);
+        $key = self::key($name, 60000, 'x');
+        self::assertSame(2, $this->admin->zcard($key));
+        self::assertNotNull($this->admin->zscore($key, $tokens[0]));
+        self::assertNotNull($this->admin->zscore($key, $tokens[2]));
+        self::assertFalse($this->limiter($client, name: $name)->cancel('y', $tokens[0]));
+        self::assertFalse($this->limiter($client, name: $name, windowMs: 1000)->cancel('x', $tokens[0]));
+        self::assertFalse($this->limiter($client, name: 'other-' . Server::hex(4))->cancel('x', $tokens[0]));
+        self::assertNotNull($this->admin->zscore($key, $tokens[0]));
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function cancelling_the_newest_entry_keeps_the_ttl_and_the_last_entry_deletes_the_key(string $kind): void
+    {
+        $name = 'cancel-ttl-' . Server::hex(4);
+        $limiter = $this->limiter(Server::client($kind), name: $name, limit: 5);
+        $a = $limiter->hit('x');
+        $b = $limiter->hit('x');
+        $key = self::key($name, 60000, 'x');
+        $before = $this->admin->executeRaw(['PEXPIRETIME', $key]);
+        $limiter->cancel('x', (string) $b->token);
+        self::assertSame($before, $this->admin->executeRaw(['PEXPIRETIME', $key]));
+        $limiter->cancel('x', (string) $a->token);
+        self::assertSame(0, $this->admin->exists($key));
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function a_stale_token_after_reset_or_expiry_leaves_the_new_admission(string $kind): void
+    {
+        $client = Server::client($kind);
+        $name = 'cancel-reset-' . Server::hex(4);
+        $limiter = $this->limiter($client, name: $name, limit: 1);
+        $old = $limiter->hit('x');
+        $limiter->reset('x');
+        $fresh = $limiter->hit('x');
+        self::assertTrue($fresh->allowed);
+        self::assertFalse($limiter->cancel('x', (string) $old->token));
+        self::assertNotNull($this->admin->zscore(self::key($name, 60000, 'x'), (string) $fresh->token));
+        self::assertFalse($limiter->hit('x')->allowed);
+
+        $name = 'cancel-expiry-' . Server::hex(4);
+        $limiter = $this->limiter($client, name: $name, limit: 1, windowMs: 50);
+        $old = $limiter->hit('x');
+        usleep(200_000);
+        self::assertSame(0, $this->admin->exists(self::key($name, 50, 'x')));
+        $fresh = $limiter->hit('x');
+        self::assertTrue($fresh->allowed);
+        self::assertFalse($limiter->cancel('x', (string) $old->token));
+        self::assertNotNull($this->admin->zscore(self::key($name, 50, 'x'), (string) $fresh->token));
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function cancel_throws_wrongtype_and_a_refused_port_without_the_callback(string $kind, FailMode $mode): void
+    {
+        $name = 'cancel-wrongtype-' . Server::hex(4);
+        $this->admin->set(self::key($name, 60000, 'x'), 'not a sorted set');
+        foreach ([[Server::client($kind), $name], [self::unconnected($kind, '127.0.0.1', 1, 1.0), null]] as [$client, $n]) {
+            $caught = null;
+            try {
+                $this->limiter($client, $mode, $n)->cancel('x', str_repeat('a', 32));
+            } catch (\Throwable $error) {
+                $caught = $error;
+            }
+            self::assertNotNull($caught, 'cancel() did not throw');
+            self::assertNotInstanceOf(\InvalidArgumentException::class, $caught);
+            self::assertNotInstanceOf(\UnexpectedValueException::class, $caught);
+        }
+        self::assertSame([], $this->reports);
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
     public function a_denied_call_leaves_the_ttl_unchanged(string $kind): void
     {
         $name = 'ttl-' . Server::hex(4);

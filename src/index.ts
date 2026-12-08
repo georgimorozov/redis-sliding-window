@@ -60,6 +60,11 @@ export interface LimitResult {
   readonly resetAt: Date;
   /** True when the server gave no usable answer and the failure policy produced this result. */
   readonly degraded: boolean;
+  /**
+   * Set only when allowed and not degraded: the entry this hit recorded, for cancel(). Opaque; pass it back
+   * unchanged (docs/design.md, "Cancelling a hit").
+   */
+  readonly token?: string;
 }
 
 const MAX_WINDOW_MS = 31_536_000_000;
@@ -69,6 +74,9 @@ const WARNING_CODE = 'RSW_ON_ERROR_FAILED';
 const SELECT_PROBE = "redis.call('SELECT', ARGV[1]) return 1";
 /** reset() on a database other than 0: SELECT first and uncaught, so a rejected index deletes nothing. */
 const SELECT_DEL = "redis.call('SELECT', ARGV[1]) return redis.call('DEL', KEYS[1])";
+/** cancel() on a database other than 0: SELECT first and uncaught, so a rejected index removes nothing. */
+const SELECT_ZREM = "redis.call('SELECT', ARGV[2]) return redis.call('ZREM', KEYS[1], ARGV[1])";
+const TOKEN_PATTERN = /^[0-9a-f]{32}$/;
 
 type ScriptReply = readonly [
   allowed: number,
@@ -208,7 +216,7 @@ export class SlidingWindowLimiter {
       }
     }
     const [allowed, remaining, retryAfterMs, resetAfterMs] = this.#parseReply(reply);
-    return {
+    const result = {
       allowed: allowed === 1,
       remaining,
       retryAfterMs,
@@ -216,6 +224,7 @@ export class SlidingWindowLimiter {
       resetAt: new Date(Date.now() + resetAfterMs),
       degraded: false,
     };
+    return allowed === 1 ? { ...result, token: nonce } : result;
   }
 
   /**
@@ -233,6 +242,28 @@ export class SlidingWindowLimiter {
     if (count !== 0 && count !== 1) {
       throw new Error('redis-sliding-window: unexpected reply to the bucket deletion');
     }
+  }
+
+  /**
+   * Removes the one entry an allowed hit() recorded, by its `token`, from the bucket for `identifier` (this
+   * limiter's prefix, name and window). Resolves true when this call removed it, false when it was not there
+   * (already cancelled, aged out and pruned, reset, or expired). Every error throws, in both failure modes, and
+   * onError never runs (docs/design.md, "Cancelling a hit"). A timeout leaves the outcome unknown.
+   */
+  async cancel(identifier: string, token: string): Promise<boolean> {
+    const key = this.#keyOf(identifier);
+    if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) {
+      throw new TypeError('redis-sliding-window: token must be a token returned by hit()');
+    }
+    const reply =
+      this.#dbArgs.length > 0
+        ? await this.#client.call('EVAL', SELECT_ZREM, 1, key, token, ...this.#dbArgs)
+        : await this.#client.call('ZREM', key, token);
+    const count = this.#acceptStrings && (reply === '0' || reply === '1') ? Number(reply) : reply;
+    if (count !== 0 && count !== 1) {
+      throw new Error('redis-sliding-window: unexpected reply to the entry removal');
+    }
+    return count === 1;
   }
 
   #keyOf(identifier: string): string {

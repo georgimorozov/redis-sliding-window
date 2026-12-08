@@ -348,6 +348,93 @@ describe(`the limiter against ${host}:${port}`, () => {
     });
   });
 
+  describe('cancel()', () => {
+    it('frees the slot: a full bucket admits the next hit, and a second cancel returns false', async () => {
+      const name = `cancel-${hex(4)}`;
+      const l = limiter({ name, limit: 2 });
+      const first = await l.hit('x');
+      await l.hit('x');
+      expect((await l.hit('x')).allowed).toBe(false);
+      await expect(l.cancel('x', first.token!)).resolves.toBe(true);
+      await expect(l.cancel('x', first.token!)).resolves.toBe(false);
+      expect(await l.hit('x')).toMatchObject({ allowed: true, remaining: 0 });
+    });
+
+    it('removes only that entry: sibling hits survive', async () => {
+      const name = `cancel-sib-${hex(4)}`;
+      const l = limiter({ name, limit: 5 });
+      const tokens: string[] = [];
+      for (let i = 0; i < 3; i += 1) tokens.push((await l.hit('x')).token!);
+      await l.cancel('x', tokens[1]!);
+      expect(await admin.zrange(keyOf(name, 60000, 'x'), '0', '-1')).toEqual(
+        expect.arrayContaining([tokens[0], tokens[2]]),
+      );
+      expect(await admin.zcard(keyOf(name, 60000, 'x'))).toBe(2);
+    });
+
+    it('a wrong identifier, window or name leaves the original entry', async () => {
+      const name = `cancel-scope-${hex(4)}`;
+      const { token } = await limiter({ name }).hit('x');
+      expect(await limiter({ name }).cancel('y', token!)).toBe(false);
+      expect(await limiter({ name, windowMs: 1000 }).cancel('x', token!)).toBe(false);
+      expect(await limiter({ name: `other-${hex(4)}` }).cancel('x', token!)).toBe(false);
+      expect(await admin.zscore(keyOf(name, 60000, 'x'), token!)).not.toBeNull();
+    });
+
+    it('cancelling the last entry deletes the key; cancelling the newest leaves the TTL', async () => {
+      const name = `cancel-ttl-${hex(4)}`;
+      const key = keyOf(name, 60000, 'x');
+      const l = limiter({ name, limit: 5 });
+      const a = await l.hit('x');
+      const b = await l.hit('x');
+      const before = await admin.call('PEXPIRETIME', key);
+      await l.cancel('x', b.token!);
+      expect(await admin.call('PEXPIRETIME', key)).toBe(before);
+      await l.cancel('x', a.token!);
+      expect(await admin.exists(key)).toBe(0);
+    });
+
+    it('a stale token after reset-then-readmit leaves the new admission', async () => {
+      const name = `cancel-reset-${hex(4)}`;
+      const l = limiter({ name, limit: 1 });
+      const old = await l.hit('x');
+      await l.reset('x');
+      const fresh = await l.hit('x');
+      expect(fresh.allowed).toBe(true);
+      expect(await l.cancel('x', old.token!)).toBe(false);
+      expect(await admin.zscore(keyOf(name, 60000, 'x'), fresh.token!)).not.toBeNull();
+      expect((await l.hit('x')).allowed).toBe(false);
+    });
+
+    it('a stale token after expiry-then-readmit leaves the new admission', async () => {
+      const name = `cancel-expiry-${hex(4)}`;
+      const l = limiter({ name, limit: 1, windowMs: 50 });
+      const old = await l.hit('x');
+      await sleep(200);
+      expect(await admin.exists(keyOf(name, 50, 'x'))).toBe(0);
+      const fresh = await l.hit('x');
+      expect(fresh.allowed).toBe(true);
+      expect(await l.cancel('x', old.token!)).toBe(false);
+      expect(await admin.zscore(keyOf(name, 50, 'x'), fresh.token!)).not.toBeNull();
+    });
+
+    it.each(MODES)('WRONGTYPE throws without the callback (fail %s)', async (failMode) => {
+      const name = `cancel-wrongtype-${hex(4)}`;
+      await admin.set(keyOf(name, 60000, 'x'), 'not a sorted set');
+      const onError = vi.fn();
+      const l = limiter({ name, failMode, onError });
+      await expect(l.cancel('x', 'a'.repeat(32))).rejects.toThrow(/WRONGTYPE/);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it.each(MODES)('throws an outage without the callback (fail %s)', async (failMode) => {
+      const onError = vi.fn();
+      const l = limiter({ client: client({ port: 1 }), failMode, onError });
+      await expect(l.cancel('x', 'a'.repeat(32))).rejects.toThrow();
+      expect(onError).not.toHaveBeenCalled();
+    });
+  });
+
   describe('databases', () => {
     let db0: Redis;
     let db2: Redis;
@@ -443,6 +530,19 @@ describe(`the limiter against ${host}:${port}`, () => {
       expect(await db0.get(key)).toBe('db0');
     });
 
+    it('cancel() on db 2 removes the db-2 entry and leaves a same-name db-0 key alone', async () => {
+      const name = `db2-cancel-${hex(4)}`;
+      const key = keyOf(name, 60000, 'x');
+      const c = client({ db: 2 });
+      const l = limiter({ client: c, name, limit: 1 });
+      const { token } = await l.hit('x');
+      await db0.zadd(key, Date.now() * 1000, token!);
+      expect(await l.cancel('x', token!)).toBe(true);
+      expect(await db2.exists(key)).toBe(0);
+      expect(await db0.zscore(key, token!)).not.toBeNull();
+      expect(await l.hit('x')).toMatchObject({ allowed: true, remaining: 0 });
+    });
+
     describe.each(MODES)('an index the server rejects (fail %s)', (failMode) => {
       it('load() and hit() throw, cached or after SCRIPT FLUSH, and a db-0 bucket is untouched', async () => {
         const name = `db-bad-${hex(4)}`;
@@ -462,6 +562,20 @@ describe(`the limiter against ${host}:${port}`, () => {
         const ttl = await db0.pttl(key);
         expect(ttl).toBeGreaterThan(590_000);
         expect(ttl).toBeLessThanOrEqual(600_000);
+      });
+
+      it('cancel() throws and a seeded db-0 bucket keeps its members and TTL', async () => {
+        const name = `db-bad-cancel-${hex(4)}`;
+        const key = keyOf(name, 60000, 'x');
+        const token = 'b'.repeat(32);
+        await db0.zadd(key, Date.now() * 1000, token);
+        await db0.pexpire(key, 600_000);
+        const onError = vi.fn();
+        const l = limiter({ client: client({ db: 9999 }), name, failMode, onError });
+        await expect(l.cancel('x', token)).rejects.toThrow(/ERR/);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.zscore(key, token)).not.toBeNull();
+        expect(await db0.pttl(key)).toBeGreaterThan(590_000);
       });
 
       it('reset() throws and a seeded db-0 bucket keeps its members and TTL', async () => {
@@ -498,6 +612,19 @@ describe(`the limiter against ${host}:${port}`, () => {
         await expect(l.hit('x')).rejects.toThrow(/NOPERM|permission/i);
         expect(onError).not.toHaveBeenCalled();
         expect(await db0.exists(keyOf(name, 60000, 'x'))).toBe(0);
+      });
+
+      it.each(MODES)('cancel() throws and a db-0 entry survives (fail %s)', async (failMode) => {
+        const name = `db-acl-cancel-${hex(4)}`;
+        const key = keyOf(name, 60000, 'x');
+        const token = 'c'.repeat(32);
+        await db0.zadd(key, Date.now() * 1000, token);
+        const onError = vi.fn();
+        const c = client({ username: user, password: 'pw', db: 2 });
+        const l = limiter({ client: c, name, failMode, onError });
+        await expect(l.cancel('x', token)).rejects.toThrow(/NOPERM|permission/i);
+        expect(onError).not.toHaveBeenCalled();
+        expect(await db0.zscore(key, token)).not.toBeNull();
       });
 
       it.each(MODES)('reset() throws and a db-0 bucket survives (fail %s)', async (failMode) => {

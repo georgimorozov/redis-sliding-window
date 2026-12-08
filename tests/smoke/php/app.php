@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 // The consumer's HTTP front controller for scenario-http-429.php (php -S): limit 2 per minute per client IP;
-// /signed-in resets the client's bucket.
+// /signed-in resets the client's bucket; /failing is admitted, its work fails, and it cancels its hit.
 
 use GeorgiMorozov\RedisSlidingWindow\FailMode;
 use GeorgiMorozov\RedisSlidingWindow\SlidingWindowLimiter;
@@ -26,7 +26,20 @@ if (($_SERVER['REQUEST_URI'] ?? '') === '/signed-in') {
 
     return;
 }
-$result = $limiter->hit((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+$identifier = (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+$result = $limiter->hit($identifier);
+if (($_SERVER['REQUEST_URI'] ?? '') === '/failing' && $result->allowed && $result->token !== null) {
+    // The guarded work failed: give the slot back, never failing the request over the cancel itself.
+    try {
+        $removed = $limiter->cancel($identifier, $result->token);
+    } catch (\Throwable) {
+        $removed = false;
+    }
+    http_response_code(503);
+    header('X-Cancelled: ' . ($removed ? 'true' : 'false'));
+
+    return;
+}
 if (!$result->allowed) {
     http_response_code(429);
     header('Retry-After: ' . $result->retryAfterSeconds());

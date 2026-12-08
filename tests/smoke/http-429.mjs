@@ -1,5 +1,6 @@
 // Smoke: a consumer's HTTP server answers 429 with Retry-After once the limit is reached, and a reset (as after a
-// successful sign-in, POST /signed-in) lets the client through again.
+// successful sign-in, POST /signed-in) lets the client through again. GET /failing is admitted, then its work
+// fails and it cancels its hit, so the slot it used is free again.
 // Runs from a directory where the packed tarball and ioredis are installed (tests/smoke/run-consumer.sh).
 import assert from 'node:assert/strict';
 import console from 'node:console';
@@ -34,7 +35,15 @@ const server = createServer(async (request, response) => {
     response.end();
     return;
   }
-  const result = await limiter.hit(request.socket.remoteAddress ?? 'unknown');
+  const identifier = request.socket.remoteAddress ?? 'unknown';
+  const result = await limiter.hit(identifier);
+  if (request.url === '/failing' && result.allowed) {
+    // The guarded work failed: give the slot back, never failing the request over the cancel itself.
+    const removed = await limiter.cancel(identifier, result.token).catch(() => false);
+    response.writeHead(503, { 'X-Cancelled': String(removed) });
+    response.end('failed');
+    return;
+  }
   if (!result.allowed) {
     response.writeHead(429, { 'Retry-After': String(retryAfterSeconds(result)) });
     response.end('Too Many Requests');
@@ -65,8 +74,16 @@ try {
   await after.text();
   assert.equal(after.status, 200);
   assert.equal(after.headers.get('ratelimit-remaining'), '1');
+  const failing = await globalThis.fetch(`${url}failing`);
+  await failing.text();
+  assert.equal(failing.status, 503);
+  assert.equal(failing.headers.get('x-cancelled'), 'true');
+  const afterCancel = await globalThis.fetch(url);
+  await afterCancel.text();
+  assert.equal(afterCancel.status, 200);
+  assert.equal(afterCancel.headers.get('ratelimit-remaining'), '0');
   console.log(
-    `http-429: statuses ${statuses.join(', ')}; Retry-After ${retryAfter}; after reset 200`,
+    `http-429: statuses ${statuses.join(', ')}; Retry-After ${retryAfter}; after reset 200; after cancel 200`,
   );
 } finally {
   server.close();

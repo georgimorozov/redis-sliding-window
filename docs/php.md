@@ -39,6 +39,9 @@ if (!$result->allowed) {
 - With fail open, `hit()` never throws on an outage (connect, timeout, `LOADING`, `BUSY`, `MASTERDOWN`,
   `READONLY`): it returns an allowed, degraded result and calls `onError`. A server reply that rejects the
   credentials or the configuration throws in both modes.
+- `cancel($identifier, $token)` removes the one entry an allowed, non-degraded hit recorded (`$result->token`);
+  `true` means this call removed it. It throws on every error, like `reset()`, so catch it when it is cleanup
+  (README, "Cancelling a hit").
 - `reset($identifier)` deletes that identifier's bucket, so its next `hit()` starts a fresh window. Call it only
   after the action the limit protects has succeeded, for example a successful sign-in:
 
