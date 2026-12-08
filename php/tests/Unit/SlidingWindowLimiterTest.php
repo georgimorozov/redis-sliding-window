@@ -509,11 +509,38 @@ final class SlidingWindowLimiterTest extends TestCase
     }
 
     #[Test]
-    public function cancel_marks_the_identifier_sensitive(): void
+    public function cancel_marks_the_identifier_and_the_token_sensitive(): void
     {
-        $parameter = (new \ReflectionMethod(SlidingWindowLimiter::class, 'cancel'))->getParameters()[0];
-        self::assertSame('identifier', $parameter->getName());
-        self::assertCount(1, $parameter->getAttributes(\SensitiveParameter::class));
+        $parameters = (new \ReflectionMethod(SlidingWindowLimiter::class, 'cancel'))->getParameters();
+        self::assertSame(['identifier', 'token'], array_map(fn(\ReflectionParameter $p) => $p->getName(), $parameters));
+        foreach ($parameters as $parameter) {
+            self::assertCount(1, $parameter->getAttributes(\SensitiveParameter::class));
+        }
+    }
+
+    #[Test]
+    #[DataProvider('kinds')]
+    public function cancel_keeps_the_token_out_of_exception_traces(string $kind): void
+    {
+        $previous = ini_set('zend.exception_ignore_args', '0');
+        try {
+            $token = str_repeat('b', 32);
+            [$limiter] = $this->limiter($kind, [['error', 'NOPERM no']]);
+            try {
+                $limiter->cancel('secret-id', $token);
+                self::fail('no exception');
+            } catch (\Throwable $error) {
+                $frames = array_values(array_filter($error->getTrace(), fn(array $f) => $f['function'] === 'cancel'));
+                self::assertNotEmpty($frames);
+                $args = $frames[0]['args'] ?? [];
+                self::assertCount(2, $args);
+                self::assertInstanceOf(\SensitiveParameterValue::class, $args[0]);
+                self::assertInstanceOf(\SensitiveParameterValue::class, $args[1]);
+                self::assertStringNotContainsString($token, $error->getTraceAsString());
+            }
+        } finally {
+            ini_set('zend.exception_ignore_args', $previous === false ? '1' : $previous);
+        }
     }
 
     #[Test]

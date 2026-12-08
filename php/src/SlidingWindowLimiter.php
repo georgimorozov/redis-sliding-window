@@ -127,7 +127,7 @@ final class SlidingWindowLimiter
      * cancelled, aged out and pruned, reset, or expired). Every error throws, in both failure modes, and
      * onError never runs (docs/design.md, "Cancelling a hit"). A timeout leaves the outcome unknown.
      */
-    public function cancel(#[\SensitiveParameter] string $identifier, string $token): bool
+    public function cancel(#[\SensitiveParameter] string $identifier, #[\SensitiveParameter] string $token): bool
     {
         $key = $this->key($identifier);
         if (preg_match(self::TOKEN_PATTERN, $token) !== 1) {
