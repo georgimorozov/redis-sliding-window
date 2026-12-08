@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-08
+
 ### Added
 
 - `cancel(identifier, token)` in both packages (TypeScript `Promise<boolean>`, PHP `bool`): an allowed, non-degraded `hit()` result now carries `token` (TypeScript `token?: string`, PHP `Result::$token`, a trailing nullable constructor parameter), and `cancel()` removes exactly that entry with `ZREM` (TypeScript on a nonzero ioredis `db`: an `EVAL` that runs `SELECT` then `ZREM`). `true` means this call removed the entry. Every error throws in both failure modes and `onError` never runs; a stale token after a reset or expiry removes nothing (README, "Cancelling a hit").
@@ -38,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release helpers: `scripts/docker-test.sh release-dist` builds `dist/` for a release commit and `tag-check` proves a local tag installs with npm and Composer (`docs/release.md`).
 - Project scaffold: the TypeScript `FailMode` and `LimitResult` types, the PHP `FailMode` enum, two shared test vectors, Docker-based checks (unit tests, integration tests against Valkey, package checks), and the release procedure (`docs/release.md`).
 
-[Unreleased]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/georgimorozov/redis-sliding-window/releases/tag/v1.0.0
