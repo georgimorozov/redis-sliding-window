@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `onError` receives the original client error as an optional third argument (TypeScript `error: unknown`, PHP `\Throwable`), unwrapped, so an error tracker captures the Redis client failure's own stack: the `EVALSHA` error, or the `EVAL` fallback's after `NOSCRIPT`. The report and context are unchanged and still never hold the identifier; the error can (README, "Failure policy"). Two-parameter callbacks keep working (#21).
+- `onError` receives the original client error as an optional third argument (TypeScript `error: unknown`, PHP `\Throwable`), unwrapped, so an error tracker captures the Redis client failure's own stack: the `EVALSHA` error, or the `EVAL` fallback's after `NOSCRIPT`. The report and context are unchanged and still never hold the identifier; the error itself can (README, "Failure policy"). Two-parameter callbacks keep working (#21).
 
 ## [1.2.0] - 2026-12-08
 
