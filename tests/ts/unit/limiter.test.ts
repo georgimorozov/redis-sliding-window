@@ -7,8 +7,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   retryAfterSeconds,
   SlidingWindowLimiter,
+  type ErrorContext,
   type LimiterOptions,
   type LimitResult,
+  type UnavailableReport,
 } from '../../../src/index.js';
 import { SCRIPT, SCRIPT_SHA } from '../../../src/script.js';
 
@@ -333,8 +335,9 @@ describe('the failure policy', () => {
   describe.each(['open', 'closed'] as const)('fail %s', (failMode) => {
     it.each(Object.keys(ERRORS))('degrades on %s and calls onError once', async (kind) => {
       const onError = vi.fn();
+      const thrown = ERRORS[kind]!();
       const { limiter: l } = limiter({ failMode, onError, limit: 5, windowMs: 1000 }, async () => {
-        throw ERRORS[kind]!();
+        throw thrown;
       });
       const before = Date.now();
       const result = await l.hit('secret-identifier');
@@ -351,7 +354,9 @@ describe('the failure policy', () => {
       );
       expect(result.resetAt.getTime()).toBeGreaterThanOrEqual(before + 1000);
       expect(onError).toHaveBeenCalledTimes(1);
-      const [report, context] = onError.mock.calls[0]!;
+      const [report, context, error] = onError.mock.calls[0]!;
+      expect(error).toBe(thrown);
+      expect(Object.keys(report as object)).toStrictEqual(['reason', 'message']);
       const reason = REASONS[kind];
       expect(report).toStrictEqual({ reason, message: `Redis or Valkey unavailable: ${reason}` });
       expect(context).toStrictEqual({ name: 'login', failMode });
@@ -400,10 +405,15 @@ describe('the failure policy', () => {
       if (command === 'EVALSHA') throw replyError('NOSCRIPT No matching script.');
       throw second();
     };
-    const degraded = limiter({ onError }, noscriptThen(ERRORS.closed!));
+    const fallback = ERRORS.closed!();
+    const degraded = limiter(
+      { onError },
+      noscriptThen(() => fallback),
+    );
     expect(await degraded.limiter.hit('x')).toMatchObject({ degraded: true, allowed: false });
     expect(onError).toHaveBeenCalledTimes(1);
     expect(degraded.call).toHaveBeenCalledTimes(2);
+    expect(onError.mock.calls[0]![2]).toBe(fallback);
 
     const wrongType = replyError(
       'WRONGTYPE Operation against a key holding the wrong kind of value',
@@ -426,6 +436,18 @@ describe('the failure policy', () => {
 });
 
 describe('the onError callback', () => {
+  it('a two-parameter callback still runs with the report and context', async () => {
+    const seen: unknown[] = [];
+    const twoArgs = (report: UnavailableReport, context: ErrorContext): void => {
+      seen.push(report.reason, context.name);
+    };
+    const { limiter: l } = limiter({ failMode: 'open', onError: twoArgs }, async () => {
+      throw ERRORS.timeout!();
+    });
+    expect((await l.hit('x')).degraded).toBe(true);
+    expect(seen).toStrictEqual(['timeout', 'login']);
+  });
+
   const failing = async () => {
     throw ERRORS.closed!();
   };

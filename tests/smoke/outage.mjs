@@ -1,5 +1,5 @@
 // Smoke: with the server unreachable, fail open lets the request through and fail closed denies it,
-// and both report through onError without the identifier.
+// and both report through onError without the identifier, passing the client's error as the third argument.
 import assert from 'node:assert/strict';
 import console from 'node:console';
 import { Redis } from 'ioredis';
@@ -23,7 +23,7 @@ for (const failMode of ['open', 'closed']) {
     limit: 5,
     windowMs: 1000,
     failMode,
-    onError: (report, context) => reports.push({ report, context }),
+    onError: (report, context, error) => reports.push({ report, context, error }),
   });
   const result = await limiter.hit('user-42');
   assert.equal(result.degraded, true);
@@ -34,7 +34,12 @@ for (const failMode of ['open', 'closed']) {
     message: 'Redis or Valkey unavailable: connection',
   });
   assert.deepEqual(reports[0].context, { name: 'smoke-outage', failMode });
-  assert.ok(!JSON.stringify(reports).includes('user-42'));
+  assert.ok(reports[0].error instanceof Error);
+  assert.ok(
+    !JSON.stringify(reports.map(({ report, context }) => ({ report, context }))).includes(
+      'user-42',
+    ),
+  );
   console.log(
     `outage: fail ${failMode} -> allowed ${result.allowed}, reason ${reports[0].report.reason}`,
   );

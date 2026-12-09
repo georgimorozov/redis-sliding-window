@@ -19,7 +19,7 @@ final class SlidingWindowLimiterTest extends TestCase
 {
     private const NONCE = '/^[0-9a-f]{32}$/D';
 
-    /** @var list<array{UnavailableReport, ErrorContext}> */
+    /** @var list<array{UnavailableReport, ErrorContext, \Throwable}> */
     private array $reports = [];
 
     /**
@@ -29,14 +29,14 @@ final class SlidingWindowLimiterTest extends TestCase
     private function limiter(string $kind, array $steps, FailMode $mode = FailMode::Closed, int $limit = 3, int $windowMs = 60000, string $prefix = 'rsw:'): array
     {
         [$client, $sent] = Clients::make($kind, $steps);
-        $limiter = new SlidingWindowLimiter($client, 'login', $limit, $windowMs, $mode, function (UnavailableReport $report, ErrorContext $context): void {
-            $this->reports[] = [$report, $context];
+        $limiter = new SlidingWindowLimiter($client, 'login', $limit, $windowMs, $mode, function (UnavailableReport $report, ErrorContext $context, \Throwable $error): void {
+            $this->reports[] = [$report, $context, $error];
         }, $prefix);
 
         return [$limiter, $sent];
     }
 
-    /** @return list<array{UnavailableReport, ErrorContext}> */
+    /** @return list<array{UnavailableReport, ErrorContext, \Throwable}> */
     private function reported(): array
     {
         return $this->reports;
@@ -178,6 +178,8 @@ final class SlidingWindowLimiterTest extends TestCase
             self::assertCount(1, $reports);
             self::assertSame($code, $reports[0][0]->reason);
             self::assertSame('Redis or Valkey unavailable: ' . $code, $reports[0][0]->message);
+            self::assertSame($reply, $reports[0][2]->getMessage());
+            self::assertSame(['reason', 'message'], array_keys(get_object_vars($reports[0][0])));
         }
     }
 
@@ -229,6 +231,35 @@ final class SlidingWindowLimiterTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function a_two_parameter_callback_still_runs(string $kind, FailMode $mode): void
+    {
+        [$client] = Clients::make($kind, [['error', 'LOADING loading']]);
+        $seen = [];
+        $limiter = new SlidingWindowLimiter($client, 'login', 3, 60000, $mode, function (UnavailableReport $report, ErrorContext $context) use (&$seen): void {
+            $seen[] = $report->reason;
+        });
+        self::assertTrue($limiter->hit('x')->degraded);
+        self::assertSame(['LOADING'], $seen);
+    }
+
+    #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function the_callback_receives_the_very_throwable_the_client_raised(string $kind, FailMode $mode): void
+    {
+        foreach ([false, true] as $afterNoscript) {
+            $this->reports = [];
+            $thrown = $kind === 'predis' ? new \Predis\Response\ServerException('LOADING loading') : new \RedisException('Connection lost');
+            $step = $kind === 'predis' ? static fn(): \Throwable => $thrown : static fn(): array => [$thrown, null];
+            $steps = $afterNoscript ? [['error', 'NOSCRIPT No matching script.'], $step] : [$step];
+            [$limiter] = $this->limiter($kind, $steps, $mode);
+            self::assertTrue($limiter->hit('x')->degraded);
+            self::assertCount(1, $this->reports);
+            self::assertSame($thrown, $this->reported()[0][2]);
+        }
+    }
+
+    #[Test]
     #[DataProvider('kinds')]
     public function noscript_falls_back_to_one_eval_with_the_same_nonce(string $kind): void
     {
@@ -250,6 +281,7 @@ final class SlidingWindowLimiterTest extends TestCase
         [$limiter] = $this->limiter($kind, [['error', 'NOSCRIPT No matching script.'], ['error', 'LOADING loading']], $mode);
         self::assertTrue($limiter->hit('x')->degraded);
         self::assertSame('LOADING', $this->reports[0][0]->reason);
+        self::assertSame('LOADING loading', $this->reports[0][2]->getMessage());
 
         [$limiter] = $this->limiter($kind, [['error', 'NOSCRIPT No matching script.'], ['error', 'NOSCRIPT again']], $mode);
         $this->expectExceptionMessage('NOSCRIPT again');
@@ -279,7 +311,7 @@ final class SlidingWindowLimiterTest extends TestCase
         self::assertFalse((new \ReflectionClass(UnavailableReport::class))->implementsInterface(\Throwable::class));
         self::assertSame(['reason' => 'BUSY', 'message' => 'Redis or Valkey unavailable: BUSY'], get_object_vars($report));
         self::assertSame(['name' => 'login', 'failMode' => $mode], get_object_vars($context));
-        self::assertStringNotContainsString('secret-identifier', serialize($this->reports));
+        self::assertStringNotContainsString('secret-identifier', serialize([$report, $context]));
     }
 
     #[Test]
