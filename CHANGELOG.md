@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
 ### Added
 
-- `onError` receives the original client error as an optional third argument (TypeScript `error: unknown`, PHP `\Throwable`), unwrapped, so an error tracker captures the Redis client failure's own stack: the `EVALSHA` error, or the `EVAL` fallback's after `NOSCRIPT`. The report and context are unchanged and still never hold the identifier; the error can (README, "Failure policy"). Two-parameter callbacks keep working (#21).
+- `onError` receives the original client error as an optional third argument (TypeScript `error: unknown`, PHP `\Throwable`), unwrapped, so an error tracker captures the Redis client failure's own stack: the `EVALSHA` error, or the `EVAL` fallback's after `NOSCRIPT`. The report and context are unchanged and still never hold the identifier; the error itself can (README, "Failure policy"). Two-parameter callbacks keep working (#21).
 
 ## [1.2.0] - 2026-12-08
 
@@ -44,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release helpers: `scripts/docker-test.sh release-dist` builds `dist/` for a release commit and `tag-check` proves a local tag installs with npm and Composer (`docs/release.md`).
 - Project scaffold: the TypeScript `FailMode` and `LimitResult` types, the PHP `FailMode` enum, two shared test vectors, Docker-based checks (unit tests, integration tests against Valkey, package checks), and the release procedure (`docs/release.md`).
 
-[Unreleased]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/georgimorozov/redis-sliding-window/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/georgimorozov/redis-sliding-window/releases/tag/v1.0.0

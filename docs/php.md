@@ -20,7 +20,7 @@ $redis = new Predis\Client([
 // or phpredis: $redis = new Redis(); $redis->pconnect('127.0.0.1', 6379, 1.0, 'rate-limit', 0, 1.0);
 
 $limiter = new SlidingWindowLimiter($redis, 'login', 5, 900_000, FailMode::Closed,
-    onError: static function (UnavailableReport $report, ErrorContext $context): void {
+    onError: static function (UnavailableReport $report, ErrorContext $context, ?\Throwable $error = null): void {
         error_log("{$context->name}: {$report->message}");
     });
 
