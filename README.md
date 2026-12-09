@@ -206,9 +206,13 @@ Every limiter is constructed with a required `failMode`; there is no default.
 
 - **Outages degrade.** No reply from the server (connect failure, timeout, closed connection) or a transient
   server state (`LOADING`, `BUSY`, `MASTERDOWN`, `READONLY`) returns a result with `degraded: true`: allowed
-  under `open`, denied under `closed` (retry after `windowMs`). `onError(report, context)` runs once for each
-  degraded result, with the reason and the limiter's name, never the identifier; whatever the callback throws
-  never changes the result, and `hit()` does not throw on an outage.
+  under `open`, denied under `closed` (retry after `windowMs`). `onError(report, context, error)` runs once for
+  each degraded result, with the reason and the limiter's name, never the identifier; whatever the callback throws
+  never changes the result, and `hit()` does not throw on an outage. The optional third argument, `error`, is the
+  original client error with its stack, for an error tracker (`Sentry.captureException(error)`). Unlike `report`,
+  it can contain the command and its arguments (the key, so the identifier), the host and the port, so send it
+  deliberately. Laravel's built-in degraded-result warning never logs it; pass your own `onError` to the limiter
+  class to report it.
 - **Misconfiguration throws.** A server reply that rejects the credentials or the configuration (`NOAUTH`,
   `WRONGPASS`, `NOPERM`, `OOM`, `ERR` and others) throws in both modes, so a broken deploy is loud.
 

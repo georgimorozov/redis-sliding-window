@@ -24,7 +24,7 @@ final class LimiterTest extends TestCase
 {
     private Client $admin;
 
-    /** @var list<array{UnavailableReport, ErrorContext}> */
+    /** @var list<array{UnavailableReport, ErrorContext, \Throwable}> */
     private array $reports = [];
 
     protected function setUp(): void
@@ -56,12 +56,12 @@ final class LimiterTest extends TestCase
 
     private function limiter(Client|\Redis $client, FailMode $mode = FailMode::Closed, ?string $name = null, int $limit = 3, int $windowMs = 60000): SlidingWindowLimiter
     {
-        return new SlidingWindowLimiter($client, $name ?? 'it-' . Server::hex(4), $limit, $windowMs, $mode, function (UnavailableReport $report, ErrorContext $context): void {
-            $this->reports[] = [$report, $context];
+        return new SlidingWindowLimiter($client, $name ?? 'it-' . Server::hex(4), $limit, $windowMs, $mode, function (UnavailableReport $report, ErrorContext $context, \Throwable $error): void {
+            $this->reports[] = [$report, $context, $error];
         }, 'rsw-itest:');
     }
 
-    /** @return list<array{UnavailableReport, ErrorContext}> */
+    /** @return list<array{UnavailableReport, ErrorContext, \Throwable}> */
     private function reported(): array
     {
         return $this->reports;
@@ -417,6 +417,7 @@ final class LimiterTest extends TestCase
         self::assertSame($mode === FailMode::Open, $result->allowed);
         self::assertCount(1, $this->reports);
         self::assertSame('connection', $this->reported()[0][0]->reason);
+        self::assertInstanceOf(\Throwable::class, $this->reported()[0][2]);
     }
 
     #[Test]

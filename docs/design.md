@@ -254,7 +254,7 @@ export type UnavailableReason = 'connection' | 'timeout' | 'LOADING' | 'BUSY' | 
 /** Built from the reason alone and frozen: message is `Redis or Valkey unavailable: ${reason}`. */
 export interface UnavailableReport { readonly reason: UnavailableReason; readonly message: string }
 export interface ErrorContext { readonly name: string; readonly failMode: FailMode }
-export type OnError = (report: UnavailableReport, context: ErrorContext) => void | Promise<void>;
+export type OnError = (report: UnavailableReport, context: ErrorContext, error: unknown) => void | Promise<void>;
 export interface LimiterOptions {
   readonly client: Redis; readonly name: string; readonly limit: number; readonly windowMs: number;
   readonly failMode: FailMode; readonly onError?: OnError; readonly prefix?: string;
@@ -295,7 +295,7 @@ final readonly class Result
 
 final class SlidingWindowLimiter
 {
-    /** @param null|\Closure(UnavailableReport, ErrorContext): void $onError */
+    /** @param null|\Closure(UnavailableReport, ErrorContext, \Throwable): void $onError */
     public function __construct(\Predis\ClientInterface|\Redis $client, string $name, int $limit, int $windowMs,
         FailMode $failMode, ?\Closure $onError = null, string $prefix = 'rsw:');
     public function load(): void;
@@ -361,9 +361,21 @@ await the client's `ready` event before `load()`).
 
 ### The callback
 
-- `onError(report, context)` runs once per degraded result, before it is returned. `report` is exactly
+- `onError(report, context, error)` runs once per degraded result, before it is returned. `report` is exactly
   `{ reason, message }` and `context` exactly `{ name, failMode }`, both built by the library. Neither holds the
-  identifier or anything from the client's error (message, class, command, arguments, host).
+  identifier or anything from the client's error (message, class, command, arguments, host), so logging them is
+  always safe.
+- `error` (added in 1.3.0) is the original error the client raised, unchanged: not wrapped, cloned or frozen, so an
+  error tracker gets its real stack. It is the last failure `hit()` caught: the `EVALSHA` error, or the `EVAL`
+  fallback's after `NOSCRIPT` (never the `NOSCRIPT` error). PHP passes the `\Throwable` the adapter caught (with
+  phpredis, the `RedisException` the client threw or the one the adapter built from its recorded last error).
+  Unlike the report, it can hold the command and its arguments (the key, so the identifier), the host and the
+  port: send it to your error tracker deliberately, and scrub it there if needed. Callbacks that take two
+  parameters keep working. If the callback rethrows it, the callback-failure warning below carries its message.
+- Laravel's built-in degraded-result warning (`Limiters`) logs the reason only, never this error. To report the
+  stack from a Laravel app, construct the limiter class with your own `onError`.
+- Reporting never breaks the request (PIT-1): callback failures are still swallowed, nothing is retried, and the
+  result does not change.
 - PHP `hit()` marks `$identifier` `#[\SensitiveParameter]`, so a trace through `hit()` shows
   `Object(SensitiveParameterValue)`. Deeper frames (the client's own methods) can still hold the key.
 - Errors `hit()` throws are the client's own, unchanged (an ioredis `ReplyError` carries the key in

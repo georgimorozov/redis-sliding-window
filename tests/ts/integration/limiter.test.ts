@@ -196,6 +196,7 @@ describe(`the limiter against ${host}:${port}`, () => {
         expect(onError).toHaveBeenCalledWith(
           { reason: 'BUSY', message: 'Redis or Valkey unavailable: BUSY' },
           expect.objectContaining({ failMode }),
+          expect.any(Error),
         );
         await running;
       }
@@ -230,6 +231,7 @@ describe(`the limiter against ${host}:${port}`, () => {
       expect(result).toMatchObject({ allowed: failMode === 'open', degraded: true });
       expect(onError).toHaveBeenCalledTimes(1);
       expect(onError.mock.calls[0]?.[0]).toMatchObject({ reason: 'connection' });
+      expect(onError.mock.calls[0]?.[2]).toBeInstanceOf(Error);
     });
 
     it.each(MODES)('a connect timeout (fail %s)', async (failMode) => {

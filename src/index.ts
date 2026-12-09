@@ -24,8 +24,16 @@ export interface ErrorContext {
   readonly failMode: FailMode;
 }
 
-/** Runs once per degraded result, before it is returned. What it throws or rejects never changes the result. */
-export type OnError = (report: UnavailableReport, context: ErrorContext) => void | Promise<void>;
+/**
+ * Runs once per degraded result, before it is returned. What it throws or rejects never changes the result.
+ * `error` is the original error the client raised (the EVAL fallback's after NOSCRIPT), unwrapped, for an error
+ * tracker; unlike the report it can hold the command and its arguments (the key) and the host and port.
+ */
+export type OnError = (
+  report: UnavailableReport,
+  context: ErrorContext,
+  error: unknown,
+) => void | Promise<void>;
 
 export interface LimiterOptions {
   /**
@@ -205,13 +213,13 @@ export class SlidingWindowLimiter {
       reply = await this.#client.call('EVALSHA', SCRIPT_SHA, ...args);
     } catch (error) {
       const first = classify(error);
-      if (first.action === 'degrade') return this.#degrade(first.reason);
+      if (first.action === 'degrade') return this.#degrade(first.reason, error);
       if (first.action === 'throw') throw error;
       try {
         reply = await this.#client.call('EVAL', SCRIPT, ...args);
       } catch (fallbackError) {
         const second = classify(fallbackError);
-        if (second.action === 'degrade') return this.#degrade(second.reason);
+        if (second.action === 'degrade') return this.#degrade(second.reason, fallbackError);
         throw fallbackError;
       }
     }
@@ -299,7 +307,7 @@ export class SlidingWindowLimiter {
     return [allowed, remaining, retryAfterMs, resetAfterMs];
   }
 
-  #degrade(reason: UnavailableReason): LimitResult {
+  #degrade(reason: UnavailableReason, cause: unknown): LimitResult {
     if (this.#onError) {
       const report: UnavailableReport = Object.freeze({
         reason,
@@ -307,7 +315,7 @@ export class SlidingWindowLimiter {
       });
       const context: ErrorContext = Object.freeze({ name: this.#name, failMode: this.#failMode });
       try {
-        const returned: unknown = this.#onError(report, context);
+        const returned: unknown = this.#onError(report, context, cause);
         if (isThenable(returned)) Promise.resolve(returned).catch(warnCallbackFailed);
       } catch (error) {
         warnCallbackFailed(error);

@@ -26,7 +26,8 @@ final class SlidingWindowLimiter
      * @param int $limit Allowed requests per window: 1 to 2^53 - 1.
      * @param int $windowMs The window in milliseconds: 1 to 31536000000 (365 days).
      * @param FailMode $failMode No default: choose (docs/design.md, "Choosing a mode").
-     * @param null|\Closure(UnavailableReport, ErrorContext): void $onError Runs once per degraded result.
+     * @param null|\Closure(UnavailableReport, ErrorContext, \Throwable): void $onError Runs once per degraded result,
+     *        with the original Throwable the client raised (the EVAL fallback's after NOSCRIPT) as its third argument.
      * @param string $prefix Empty, or segments that each end in ":", none empty or all digits.
      */
     public function __construct(
@@ -82,7 +83,7 @@ final class SlidingWindowLimiter
                 throw $error;
             }
             if ($first !== Adapter::NOSCRIPT) {
-                return $this->degrade($first);
+                return $this->degrade($first, $error);
             }
             try {
                 $reply = $this->adapter->call(['EVAL', Script::source(), ...$args]);
@@ -92,7 +93,7 @@ final class SlidingWindowLimiter
                     throw $fallbackError;
                 }
 
-                return $this->degrade($second);
+                return $this->degrade($second, $fallbackError);
             }
         }
         [$allowed, $remaining, $retryAfterMs, $resetAfterMs] = $this->parseReply($reply);
@@ -179,11 +180,11 @@ final class SlidingWindowLimiter
     }
 
     /** @param 'connection'|'timeout'|'LOADING'|'BUSY'|'MASTERDOWN'|'READONLY' $reason */
-    private function degrade(string $reason): Result
+    private function degrade(string $reason, \Throwable $cause): Result
     {
         if ($this->onError !== null) {
             try {
-                ($this->onError)(new UnavailableReport($reason), new ErrorContext($this->name, $this->failMode));
+                ($this->onError)(new UnavailableReport($reason), new ErrorContext($this->name, $this->failMode), $cause);
             } catch (\Throwable $error) {
                 error_log(sprintf(
                     'redis-sliding-window: onError callback failed: %s: %s',
