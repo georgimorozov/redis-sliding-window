@@ -244,6 +244,22 @@ final class SlidingWindowLimiterTest extends TestCase
     }
 
     #[Test]
+    #[DataProvider('kindsAndModes')]
+    public function the_callback_receives_the_very_throwable_the_client_raised(string $kind, FailMode $mode): void
+    {
+        foreach ([false, true] as $afterNoscript) {
+            $this->reports = [];
+            $thrown = $kind === 'predis' ? new \Predis\Response\ServerException('LOADING loading') : new \RedisException('Connection lost');
+            $step = $kind === 'predis' ? static fn(): \Throwable => $thrown : static fn(): array => [$thrown, null];
+            $steps = $afterNoscript ? [['error', 'NOSCRIPT No matching script.'], $step] : [$step];
+            [$limiter] = $this->limiter($kind, $steps, $mode);
+            self::assertTrue($limiter->hit('x')->degraded);
+            self::assertCount(1, $this->reports);
+            self::assertSame($thrown, $this->reported()[0][2]);
+        }
+    }
+
+    #[Test]
     #[DataProvider('kinds')]
     public function noscript_falls_back_to_one_eval_with_the_same_nonce(string $kind): void
     {
